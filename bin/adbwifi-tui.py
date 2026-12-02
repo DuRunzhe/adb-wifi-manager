@@ -250,6 +250,9 @@ class State:
         except ValueError:
             empty = 0
         st = self.raw.get("MDNS_STATE", "")
+        if st == "legacy":
+            # 设备走 adb tcpip，本就不广播 mDNS —— 正常，不是故障
+            return "legacy"
         if st == "stalled":
             return "stalled"
         if empty < 3:
@@ -1017,6 +1020,8 @@ class App:
         _ms = st.mdns_state
         if _ms == "ok":
             mdns, mdns_attr = "mDNS: 可用", curses.color_pair(C_OK)
+        elif _ms == "legacy":
+            mdns, mdns_attr = "mDNS: 无广播（传统模式，正常）", curses.color_pair(C_DIM)
         elif _ms == "stalled":
             mdns, mdns_attr = "mDNS: 曾卡死已恢复", curses.color_pair(C_WARN)
         elif _ms == "flaky":
@@ -2029,7 +2034,8 @@ def cli_fallback():
     print("守护进程:", "运行中" if st.daemon_running else "已停止")
     print("无线设备:", ", ".join(st.wifi_devices) or "无")
     _ms = st.mdns_state
-    print("mDNS:", {"ok": "可用", "stalled": "曾卡死已恢复",
+    print("mDNS:", {"ok": "可用", "legacy": "无广播（传统模式，正常）",
+                    "stalled": "曾卡死已恢复",
                     "flaky": "无响应重试中", "blocked": "被屏蔽"}.get(_ms, "未知"))
     # 纯 Wi-Fi 质量（Mac ↔ AP）
     wq = st.wifi_quality

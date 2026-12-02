@@ -464,6 +464,8 @@ final class L {
         "net.ageRefresh": "数据是 %@前的 · 点此刷新",
         "net.age.unknown": "未知",
         "net.ageRefresh.tip": "点击立即重采这一段的数据：电脑侧（带宽/信噪比/延迟/拥挤）会同步刷新，有设备时一并重采各手机链路（约 8 秒）。\n\n只刷某一台手机请用它自己子菜单里的刷新。",
+        "status.note.mdnsLegacy": "mDNS 无广播（设备用传统模式，不影响使用）",
+        "status.note.mdnsLegacy.tip": "手机通过 `adb tcpip` 方式开启无线调试，这种模式不广播 mDNS 服务，所以发现列表为空。\n\n当前连接正常，无需处理。改用手机设置里的「无线调试」才会广播。",
     ]
 
     private static let zhHant: [String: String] = [
@@ -854,6 +856,8 @@ final class L {
         "net.ageRefresh": "資料是 %@前的 · 點此重新整理",
         "net.age.unknown": "未知",
         "net.ageRefresh.tip": "點擊立即重採這一段的資料：電腦側（頻寬/訊噪比/延遲/擁擠）會同步重新整理，有裝置時一併重採各手機鏈路（約 8 秒）。\n\n只刷某一臺手機請用它自己子選單裡的重新整理。",
+        "status.note.mdnsLegacy": "mDNS 無廣播（裝置用傳統模式，不影響使用）",
+        "status.note.mdnsLegacy.tip": "手機透過 `adb tcpip` 方式開啟無線偵錯，這種模式不廣播 mDNS 服務，所以發現清單為空。\n\n目前連線正常，無需處理。",
     ]
 
     private static let en: [String: String] = [
@@ -1246,5 +1250,7 @@ final class L {
         "net.ageRefresh": "Data from %@ ago · click to refresh",
         "net.age.unknown": "unknown",
         "net.ageRefresh.tip": "Refreshes what this section shows: the Mac side (bandwidth, SNR, latency, congestion) is re-sampled, plus every phone link when devices are connected (about 8s).\n\nTo refresh a single phone use the refresh entry in its own submenu.",
+        "status.note.mdnsLegacy": "No mDNS broadcast (legacy mode, harmless)",
+        "status.note.mdnsLegacy.tip": "The phone enabled wireless debugging via `adb tcpip`, which does not advertise an mDNS service, so discovery lists are empty.\n\nThe connection is fine — nothing to do. Enabling \"Wireless debugging\" in Android settings would advertise it.",
     ]
 }

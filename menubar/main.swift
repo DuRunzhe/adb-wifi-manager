@@ -1601,6 +1601,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if s.devEntries.contains(where: { $0.usable }) {
             if s.mdnsOK {
                 out.append((L.t("status.note.mdnsOK"), L.t("status.note.mdnsOK.tip"), nil))
+            } else if s.mdnsState == "legacy" {
+                // 设备走 legacy `adb tcpip`，本来就不广播 mDNS —— 正常状态，不是故障
+                out.append((L.t("status.note.mdnsLegacy"),
+                            L.t("status.note.mdnsLegacy.tip"), nil))
             } else if s.mdnsState == "stalled" {
                 // adb server 的 mDNS 曾卡死，但已通过重启恢复 —— 与"网络屏蔽"完全不同的成因
                 out.append((L.t("status.note.mdnsStalled"),

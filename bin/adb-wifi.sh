@@ -805,9 +805,29 @@ mdns_try_recover() {
     case "$last" in ''|*[!0-9]*) last=0 ;; esac
     # 节流：避免频繁重启 adb server 打断正在进行的传输
     [ $((now - last)) -lt "$MDNS_RETRY_INTERVAL" ] && return 2
-    echo "$now" > "$MDNS_RESTART_STAMP"
 
-    warn "mDNS 连续 $(mdns_empty_turns) 轮为空，重启 adb server 尝试恢复 ..."
+    # 有设备正常在线时绝不重启 adb server。
+    #
+    # 这是本工具最严重的一次误伤：手机走 legacy `adb tcpip` 模式时
+    # （adb_wifi_enabled=0、service.adb.tcp.port=5555）根本不广播 _adb._tcp，
+    # mDNS 必然长期为空。而"自愈"会 kill-server —— 那会切断**所有** adbd
+    # 连接，本来好用的无线设备被打断重连。用户看到的现像是
+    # 「USB 一断，无线也跟着断」，实际触发点在 mDNS 自愈，不在 USB。
+    #
+    # 判据：只要当前有任一无线端点处于 device 状态，说明链路本身是通的，
+    # mDNS 为空只意味着"这几种设备不广播"，不是故障，无需也绝不能重启。
+    local alive
+    alive=$(wifi_devices | awk 'NF' | wc -l | tr -d ' ')
+    if [ "${alive:-0}" -gt 0 ]; then
+        # 标记成 legacy：mDNS 为空但设备可用，属正常模式差异，不是 blocked
+        echo "legacy" > "$MDNS_STATE_FILE"
+        echo 0 > "$MDNS_EMPTY_FILE"
+        [ -f "$MDNS_RESTART_STAMP" ] || echo "$now" > "$MDNS_RESTART_STAMP"
+        return 3
+    fi
+
+    echo "$now" > "$MDNS_RESTART_STAMP"
+    warn "mDNS 连续 $(mdns_empty_turns) 轮为空且无可用无线设备，重启 adb server 尝试恢复 ..."
     restart_adb
     # mDNS 重新注册需要时间：实测重启后 0–20 秒内陆续出现服务，
     # 立即检查会误判成"网络屏蔽"。这里最多等 20 秒，每 2 秒探一次。
@@ -968,8 +988,16 @@ main_loop() {
         # 这里只需重启 adb server 让旧连接状态归零，然后照常多路发现。
         prefix=$(lan_prefix)
         if [ -n "$prefix" ] && [ -n "$last_prefix" ] && [ "$prefix" != "$last_prefix" ]; then
-            warn "检测到网络变化 ($last_prefix.x -> $prefix.x)，重启 adb server（保留记忆端点）"
-            restart_adb
+            # 有设备仍在线时先不重启：换网段后旧端点常常依然可达（经路由互通），
+            # 而 kill-server 会把这些好用的连接一起打断。等它们真的掉线，
+            # 由下面的候选端点 / 扫描逻辑接管即可。
+            _live_after_change=$(wifi_devices | awk 'NF')
+            if [ -z "$_live_after_change" ]; then
+                warn "检测到网络变化 ($last_prefix.x -> $prefix.x)，重启 adb server（保留记忆端点）"
+                restart_adb
+            else
+                info "检测到网络变化 ($last_prefix.x -> $prefix.x)，但仍有设备在线，暂不重启 adb"
+            fi
         fi
         [ -n "$prefix" ] && last_prefix="$prefix"
 
@@ -1044,8 +1072,12 @@ main_loop() {
         if [ -z "$candidates" ] && [ -z "$connected_eps" ]; then
             info "未发现可用设备（请确认手机已开启「开发者选项 → 无线调试」且与本机同一 Wi-Fi）"
             fails=$((fails + 1))
-            # 长时间无设备时，每小时重启一次 adb，避免 mDNS 守护卡死
-            if [ $((fails % 360)) -eq 0 ]; then restart_adb; fi
+            # 长时间无设备时，每小时重启一次 adb，避免 mDNS 守护卡死。
+            # 仅在所有端点都掉线时才允许：有设备在线时重启会把好的连接一起打断
+            # （与 mdns_try_recover 里同样的道理）。
+            if [ $((fails % 360)) -eq 0 ] && [ -z "$(wifi_devices | awk 'NF')" ]; then
+                restart_adb
+            fi
             wait_or_event "$CHECK_INTERVAL"
             continue
         fi
