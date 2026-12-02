@@ -18,3 +18,10 @@ prebuilt/
 
 # 本地构建产物（menubar/build.sh 生成，不入库）
 build/
+
+# App 图标是构建产物：由 menubar/gen-icon.swift 每次构建时渲染到 build/icons/，
+# 渲染结果带非确定性（SF Symbol 抗锯齿、sips 元数据），纳入版本库只会让
+# 工作区永远有 diff。源码才是唯一真相。
+Resources/icon_1024.png
+Resources/AdbWifiBar.icns
+Resources/*.iconset/

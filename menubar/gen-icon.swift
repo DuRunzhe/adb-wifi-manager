@@ -5,9 +5,9 @@
 //   - 菜单栏：系统按菜单栏标准尺寸与深浅色外观绘制，清晰度最佳
 //   - App 图标：深石板色圆角底 + 白色符号，在访达/启动台/⌘Tab 中易辨识
 //
-// 输出:
-//   Resources/icon_1024.png   1024 原始图
-//   Resources/AdbWifiBar.icns App 图标（由原始图多倍率缩放打包）
+// 输出（由 build.sh 指定为 build/icons/，属构建产物、不进版本库）:
+//   icon_1024.png    1024 原始图
+//   AdbWifiBar.icns  App 图标（由原始图多倍率缩放打包）
 //
 // 想换图标只需改下面的 SYMBOL 常量，然后重新编译。
 //

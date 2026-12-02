@@ -416,12 +416,16 @@ Android 11+ 的「无线调试」端口是**每次随机分配**的，因此脚�
 | 菜单栏 | 系统 SF Symbol 直接渲染（`setIcon`） | 系统按菜单栏标准尺寸绘制、自动适配深浅色，清晰度最佳 |
 | App 图标 | `menubar/gen-icon.swift` 生成 `.icns` | 深石板色圆角底 + 白色符号，在访达/启动台/`⌘Tab` 中易辨识 |
 
-构建时自动生成：
+构建时自动生成（输出到 `build/icons/`，**不进版本库**）：
 
 | 文件 | 用途 |
 |---|---|
-| `Resources/icon_1024.png` | 1024 原始图（App 图标源） |
-| `Resources/AdbWifiBar.icns` | 由原始图多倍率缩放打包（`Info.plist` 的 `CFBundleIconFile`） |
+| `build/icons/icon_1024.png` | 1024 原始图（App 图标源） |
+| `build/icons/AdbWifiBar.icns` | 由原始图多倍率缩放打包，复制为 `Contents/Resources/AppIcon.icns`（`Info.plist` 的 `CFBundleIconFile`） |
+
+图标属于构建产物而非源文件：它由 `gen-icon.swift` 每次构建时程序化渲染，
+且 SF Symbol 抗锯齿 + `sips` 缩放的元数据带非确定性，同一份源码两次构建的字节也不同。
+因此 `Resources/*.icns` 与 `icon_1024.png` 已加入 `.gitignore`，避免工作区永远有 diff。
 
 想换图标只需改 `gen-icon.swift` 顶部（App 图标）与 `main.swift` 里 `updateIcon`
 的符号候选（菜单栏），然后重新编译。

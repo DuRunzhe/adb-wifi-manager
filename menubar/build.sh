@@ -5,7 +5,6 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD="$ROOT/build"
 APP="$BUILD/AdbWifiBar.app"
-RES_SRC="$ROOT/Resources"
 
 mkdir -p "$BUILD"
 rm -rf "$APP"
@@ -22,9 +21,17 @@ BUILD_NUM="${ADBWIFI_BUILD:-$(git -C "$ROOT" rev-list --count HEAD 2>/dev/null |
 echo "版本: $VERSION (build $BUILD_NUM)"
 
 # 生成图标资源（App 图标 .icns，与菜单栏使用同一个 SF Symbol）
+#
+# 图标是**构建产物**，不是源文件：它由 menubar/gen-icon.swift 程序化渲染，
+# 每次构建都重新生成，且 SF Symbol 渲染 + sips 缩放带非确定性
+# （抗锯齿/元数据差异），同一份源码两次构建的字节也不同。
+# 之前输出到 Resources/ 并纳入 git，导致每次构建后 git status 都变脏、
+# 提交进去的只是某次渲染的偶然结果。现在统一输出到 build/，Resources/ 不再进版本库。
 echo "生成图标资源 ..."
+ICON_DIR="$BUILD/icons"
+mkdir -p "$ICON_DIR"
 swiftc -O -o "$BUILD/.gen-icon" "$ROOT/menubar/gen-icon.swift"
-"$BUILD/.gen-icon" "$RES_SRC"
+"$BUILD/.gen-icon" "$ICON_DIR"
 rm -f "$BUILD/.gen-icon"
 
 echo "编译 main.swift ..."
@@ -61,7 +68,7 @@ fi
 rm -rf "$TMP_BIN"
 
 # 打包 App 图标（菜单栏图标由系统 SF Symbol 直接渲染，无需图片文件）
-cp "$RES_SRC/AdbWifiBar.icns" "$APP/Contents/Resources/AppIcon.icns"
+cp "$ICON_DIR/AdbWifiBar.icns" "$APP/Contents/Resources/AppIcon.icns"
 
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

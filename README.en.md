@@ -415,8 +415,12 @@ Generated automatically at build time:
 
 | File | Purpose |
 |---|---|
-| `Resources/icon_1024.png` | 1024px master image (app icon source) |
-| `Resources/AdbWifiBar.icns` | Multi-resolution `.icns` (`CFBundleIconFile` in `Info.plist`) |
+| `build/icons/icon_1024.png` | 1024px master image (app icon source) |
+| `build/icons/AdbWifiBar.icns` | Multi-resolution `.icns`, copied to `Contents/Resources/AppIcon.icns` |
+
+Generated into `build/icons/` and **not tracked by git**: the icon is a build artifact rendered by
+`gen-icon.swift` on every build, and SF Symbol anti-aliasing plus `sips` metadata make the bytes
+non-deterministic. `Resources/*.icns` and `icon_1024.png` are therefore gitignored.
 
 To change the icon, edit the symbol in `gen-icon.swift` (app icon) and the `updateIcon`
 candidates in `main.swift` (menu bar), then rebuild.
