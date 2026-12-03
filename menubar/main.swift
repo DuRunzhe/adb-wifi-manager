@@ -252,6 +252,8 @@ struct Status {
     var mdnsEmptyTurns = ""
     /// Mac 侧当前 Wi-Fi 的 SSID（用于判断手机与电脑是否在同一 AP 下）
     var macSSID = ""
+    /// Mac 侧网络环境：默认接口 / 网关 / DNS / 子网掩码 / Wi-Fi 安全类型
+    var macIface = "", macGateway = "", macDNS = "", macSubnet = "", macSecurity = ""
     /// 信道拥塞：同信道 AP 数 / 竞争等级 / 最强干扰 / 建议信道
     var channelAPS = "", channelCrowd = "", channelStrongest = "", channelBest = ""
     /// 纯 Wi-Fi 链路质量（Mac ↔ AP，与 adb 无关）
@@ -360,6 +362,11 @@ func loadStatus() -> Status {
     s.mdnsState = kv["MDNS_STATE"] ?? ""
     s.mdnsEmptyTurns = kv["MDNS_EMPTY_TURNS"] ?? ""
     s.macSSID = kv["NET_MAC_SSID"] ?? ""
+    s.macIface = kv["NET_MAC_IFACE"] ?? ""
+    s.macGateway = kv["NET_MAC_GATEWAY"] ?? ""
+    s.macDNS = kv["NET_MAC_DNS"] ?? ""
+    s.macSubnet = kv["NET_MAC_SUBNET"] ?? ""
+    s.macSecurity = kv["NET_MAC_SECURITY"] ?? ""
     s.channelAPS = kv["NET_CHANNEL_APS"] ?? ""
     s.channelCrowd = kv["NET_CHANNEL_CROWD"] ?? ""
     s.channelStrongest = kv["NET_CHANNEL_STRONGEST"] ?? ""
@@ -769,6 +776,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     var busy = false
+    /// 菜单栏临时 loading 动效（长耗时操作期间替代图标，避免看起来“没反应”）
+    var busyIndicatorTimer: Timer?
+    var busyIndicatorPrevImage: NSImage?
+    var busyIndicatorPrevTitle = ""
+    var busyIndicatorBase = ""
+    var busyIndicatorFrame = 0
     /// 「立即开启 TCP 模式」待处理的 USB 序列号（菜单重建时写入，动作触发时读取）
     var pendingTcpipSerials: [String] = []
     var lastLoadedAt = Date.distantPast
@@ -781,6 +794,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     var refreshing = false
     var lastRefreshAt = Date.distantPast
+    /// 链路质量刷新专用标志（与通用 busy 分开，菜单项才能准确显示“刷新中”）
+    var refreshingLinkQuality = false
 
     /// 轮询间隔（秒）。用户可通过环境变量 ADBWIFI_POLL_INTERVAL 覆盖
     static let pollInterval: TimeInterval = {
@@ -1033,22 +1048,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func wifiQualityLines(_ s: Status) -> [(String, String?)] {
         var out: [(String, String?)] = []
         guard !s.macPHY.isEmpty || !s.wifiRTT.isEmpty
-                || !s.macChannel.isEmpty || !s.macBand.isEmpty else { return out }
+                || !s.macChannel.isEmpty || !s.macBand.isEmpty
+                || !s.macRate.isEmpty || !s.macRSSI.isEmpty else { return out }
 
-        // ﹣ 无线链路本身：频段 / 信道 / 频率 / 带宽 / PHY 制式
-        // 这些是「为什么快 / 为什么慢」的物理前提，以前只写在 tooltip 里，
-        // 菜单上只看得到信道号，既无频段也无单位。
+        // ﹣ 无线链路本身：SSID / 频段 / 带宽 / PHY 制式
+        // 这些是「为什么快 / 为什么慢」的物理前提。
+        // 信道统一放到下面「电脑无线」行，和 TUI 的字段划分保持一致。
         let band = bandText(s.macBand)
         var physical: [String] = []
         // AP 名字（Mac 侧 SSID）：macOS 14+ 需定位权限才读得到，读不到就不占位
         if !s.macSSID.isEmpty { physical.append(s.macSSID) }
         if !s.macPHY.isEmpty { physical.append(s.macPHY) }
-        if !band.isEmpty { physical.append(band) }
-        if !s.macChannel.isEmpty {
-            physical.append(s.macFreq.isEmpty
-                ? L.t("wifi.link.channel", s.macChannel)
-                : L.t("wifi.link.channelFreq", s.macChannel, s.macFreq))
-        }
+        if !band.isEmpty { physical.append(L.t("wifi.link.bandFull", band)) }
         if !s.macBW.isEmpty { physical.append(L.t("wifi.link.bw", s.macBW)) }
         if !physical.isEmpty {
             out.append((L.t("wifi.link.line", physical.joined(separator: " · ")),
@@ -1059,9 +1070,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             s.macBW.isEmpty ? "-" : s.macBW)))
         }
 
-        // ⓪ 带宽三口径：理论峰值 / 当前协商 / 实际可用
+        // ⓪ 可用带宽：理论峰值 / 实际可用
+        // 「当前协商」不在这里重复——它已经在下面的「电脑无线」行给出（Mbps + MB/s）。
         if let theo = Double(s.macTheo), theo > 0 {
-            let nowMB = (Double(s.wifiRateNow) ?? 0) / 8
             let usableMB = (Double(s.wifiRateUsable) ?? 0) / 8
             let ratio = Int(s.wifiRateRatio) ?? 0
             // 协商速率 / 理论峰值 的比重，反映链路降级程度
@@ -1071,7 +1082,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             else { lv = (1, L.t("rate.ratio.bad")) }
             out.append((L.t("wifi.bw.line", meter(filled: lv.step, total: 3),
                             String(format: "%.0f", theo / 8),
-                            String(format: "%.1f", nowMB),
                             String(format: "%.0f", usableMB),
                             String(format: "%d", ratio)),
                         L.t("wifi.bw.tip", s.macPHY, s.macBW, s.macMCS)))
@@ -1111,7 +1121,42 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // 必须明说「没有回应」而不是什么也不显示。
             out.append((L.t("wifi.rtt.lost", s.wifiLoss), L.t("wifi.rtt.lost.tip")))
         }
+
+        // ③ 电脑这一端的协商速率 / 信号 / 信道
+        // 电量属于供电状态，已放到上方「连接环境」区，不混在网络质量里。
+        // 每个值都自带单位，避免出现「信号 -52」这种不知道是什么的纯数字。
+        var macParts: [String] = []
+        if !s.macRate.isEmpty {
+            if let mbps = Double(s.macRate) {
+                macParts.append(L.t("wifi.mac.negotiated", s.macRate,
+                                    linkRateText(mbps)))
+            } else {
+                macParts.append(L.t("wifi.mac.negotiatedRaw", s.macRate))
+            }
+        }
+        if !s.macRSSI.isEmpty {
+            macParts.append(L.t("wifi.mac.signal", s.macRSSI))
+        }
+        if !s.macChannel.isEmpty {
+            macParts.append(s.macFreq.isEmpty
+                ? L.t("wifi.link.channel", s.macChannel)
+                : L.t("wifi.link.channelFreq", s.macChannel, s.macFreq))
+        }
+        if !macParts.isEmpty {
+            out.append((L.t("wifi.mac.line", macParts.joined(separator: " · ")),
+                        L.t("wifi.mac.tip")))
+        }
         return out
+    }
+
+    /// Mac 供电状态的本地化文案（pmset 的 charging / charged / ac / discharging）
+    func macPowerText(_ power: String) -> String {
+        switch power {
+        case "charging": return L.t("net.macbattery.charging")
+        case "charged":  return L.t("net.macbattery.charged")
+        case "ac":       return L.t("net.macbattery.ac")
+        default:         return L.t("net.macbattery.discharging")
+        }
     }
 
     func throughputLevel(_ usage: Double) -> (step: Int, label: String) {
@@ -1271,7 +1316,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 「刷新这台设备的链路质量」菜单项。
     /// tooltip 里带上数据采集时间，让用户知道点之前的数据有多旧。
     func refreshLinkItem(_ d: DevEntry, indent: String) -> NSMenuItem {
-        let it = NSMenuItem(title: indent + L.t("net.refresh"),
+        let title = refreshingLinkQuality ? L.t("net.refresh.busy") : L.t("net.refresh")
+        let it = NSMenuItem(title: indent + title,
                             action: #selector(refreshLinkQuality(_:)), keyEquivalent: "")
         it.target = self
         it.representedObject = d.serial
@@ -1284,7 +1330,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         it.toolTip = tip
         it.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil)
-        it.isEnabled = d.usable
+        it.isEnabled = d.usable && !refreshingLinkQuality
         return it
     }
 
@@ -1640,11 +1686,55 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else if !s.autoTcpip {
             env.append(L.t("env.tcp") + L.t("env.tcp.autoOff"))
         }
-        for line in env { sub.addItem(disabledItem(line)) }
-        if !s.macIP.isEmpty { sub.addItem(disabledItem(L.t("env.host") + s.macIP)) }
-        // 传输速率：只在有设备时显示
+        sub.addItem(disabledItem(L.t("env.header")))
+
+        // Wi-Fi 名称：macOS 15 起 system_profiler / ipconfig 都会打码，
+        // 有手机在线时回退到手机侧上报的同网 SSID，并标注来源。
+        var wifiName = s.macSSID
+        var wifiNameFromPhone = false
+        if wifiName.isEmpty, let d = s.devLinks.first(where: { !$0.ssid.isEmpty }) {
+            wifiName = d.ssid
+            wifiNameFromPhone = true
+        }
+        if wifiName.isEmpty {
+            sub.addItem(disabledItem("  " + L.t("env.wifiName.unknown"),
+                                     tooltip: L.t("env.wifiName.unknown.tip")))
+        } else {
+            var text = L.t("env.wifiName", wifiName)
+            if wifiNameFromPhone { text += L.t("env.wifiName.fromPhone") }
+            sub.addItem(disabledItem("  " + text,
+                                     tooltip: wifiNameFromPhone
+                                         ? L.t("env.wifiName.fromPhone.tip") : nil))
+        }
+        var netParts: [String] = []
+        if !s.macIface.isEmpty { netParts.append(L.t("env.iface", s.macIface)) }
+        if !s.macGateway.isEmpty { netParts.append(L.t("env.gateway", s.macGateway)) }
+        if !s.macDNS.isEmpty { netParts.append(L.t("env.dns", s.macDNS)) }
+        if !netParts.isEmpty {
+            sub.addItem(disabledItem("  " + netParts.joined(separator: " · ")))
+        }
+        var linkParts: [String] = []
+        if !s.macSubnet.isEmpty { linkParts.append(L.t("env.subnet", s.macSubnet)) }
+        if !s.macSecurity.isEmpty { linkParts.append(L.t("env.security", s.macSecurity)) }
+        if !linkParts.isEmpty {
+            sub.addItem(disabledItem("  " + linkParts.joined(separator: " · ")))
+        }
+
+        for line in env { sub.addItem(disabledItem("  " + line)) }
+        if !s.macIP.isEmpty {
+            sub.addItem(disabledItem("  " + L.t("env.host") + s.macIP))
+        }
+        // 电量是供电状态，不是网络质量，放在环境区而非 Wi-Fi 质量区
+        if !s.macBattery.isEmpty {
+            sub.addItem(disabledItem("  " + L.t("net.macbattery.line", s.macBattery,
+                                                 macPowerText(s.macPower))))
+        }
+        // 传输速率：只在有设备时显示。单独起一个「adb 传输」小标题，
+        // 避免与下面 Wi-Fi 质量区的「可用带宽」混在一起（一个是实时流量，一个是链路能力）。
         if !s.allDevices.isEmpty && !s.rateDownHuman.isEmpty {
-            sub.addItem(disabledItem(L.t("env.rate.line", s.rateDownHuman, s.rateUpHuman),
+            sub.addItem(disabledItem(L.t("env.rate.header")))
+            sub.addItem(disabledItem("  " + L.t("env.rate.line", s.rateDownHuman,
+                                                s.rateUpHuman),
                                      tooltip: L.t("env.rate.tip")))
             if !s.rateTotalDown.isEmpty {
                 sub.addItem(disabledItem(L.t("env.rate.total", s.rateTotalDown,
@@ -1674,7 +1764,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case "medium": crowdText = L.t("chan.crowd.medium")
             default:       crowdText = L.t("chan.crowd.low")
             }
-            // 信道号与频率已在上面的「无线链路」行说过，这行只说拥挤度，不重复。
+            // 信道号与频率已在上面的「电脑无线」行说过，这行只说拥挤度，不重复。
             let line = L.t("chan.line", String(aps), crowdText)
             // 协议里 STRONGEST / BEST 形如 "名称|-54" / "40|0"，直接塞进文案会把
             // 竖线也显示给用户，只取需要的那一段。
@@ -1692,8 +1782,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 合成可点击的一行：前面是数据新鲜度，后面是刷新动作，所见即所得。
         sub.addItem(.separator())
         let age = netAgeText(s)
-        let refreshItem = NSMenuItem(title: L.t("net.ageRefresh",
-                                                age.isEmpty ? L.t("net.age.unknown") : age),
+        let refreshTitle = refreshingLinkQuality
+            ? L.t("net.refresh.busy")
+            : L.t("net.ageRefresh", age.isEmpty ? L.t("net.age.unknown") : age)
+        let refreshItem = NSMenuItem(title: refreshTitle,
                                      action: #selector(refreshLinkQuality(_:)), keyEquivalent: "")
         refreshItem.target = self
         refreshItem.representedObject = ""     // 空表示刷新全部设备
@@ -1948,12 +2040,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// 链路数据本来由守护异步刷新，但用户刚换网络/挪动手机时想立刻看新数据，
     /// 不该被缓存卡住。
     @objc func refreshLinkQuality(_ sender: NSMenuItem) {
-        guard !busy else { return }
+        guard !busy else {
+            // 已有刷新在跑：明确告知，而不是点了没反应
+            flash(title: L.t("net.refresh.busy"), text: L.t("net.refresh.flash.tip"))
+            return
+        }
         let serial = (sender.representedObject as? String) ?? ""
         busy = true
-        flash(title: L.t("net.refresh.flash"),
-              text: serial.isEmpty ? L.t("net.refresh.flash.tip")
-                                   : deviceLabel(serial))
+        refreshingLinkQuality = true
+        // 采集可能需要 3–20 秒（等锁 / 多设备 / 离线设备超时）。
+        // 用菜单栏转圈动画持续提示，而不是 2.5 秒后就消失的 flash。
+        beginBusyIndicator(L.t("net.refresh.busy"))
         // 指定了设备就只刷这一台，其余设备的缓存数据原样保留
         var args = ["netinfo-refresh"]
         if !serial.isEmpty { args.append(serial) }
@@ -1961,6 +2058,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let r = runScript(args, timeout: 60, env: KV_ENV)
             DispatchQueue.main.async {
                 self.busy = false
+                self.refreshingLinkQuality = false
+                self.endBusyIndicator()
                 let ok = parseKV(r.out)["REFRESHED"] == "1"
                 self.flash(title: ok ? L.t("net.refresh.done")
                                      : L.t("net.refresh.failed"),
@@ -1970,6 +2069,44 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.refresh()
             }
         }
+    }
+
+    /// 长耗时操作的菜单栏 loading 指示：保存原图标/标题，用一个固定宽度的
+    /// 旋转符号代替，结束（成功或失败）后恢复。菜单跟踪期间也要动，
+    /// 因此 Timer 加入 .common 模式。
+    func beginBusyIndicator(_ title: String) {
+        guard let button = statusItem?.button else { return }
+        busyIndicatorPrevImage = button.image
+        busyIndicatorPrevTitle = button.title
+        busyIndicatorBase = title
+        busyIndicatorFrame = 0
+        renderBusyIndicator()
+        busyIndicatorTimer?.invalidate()
+        let t = Timer(timeInterval: 0.35, repeats: true) { [weak self] _ in
+            self?.renderBusyIndicator()
+        }
+        RunLoop.main.add(t, forMode: .common)
+        busyIndicatorTimer = t
+    }
+
+    func renderBusyIndicator() {
+        guard let button = statusItem?.button, !busyIndicatorBase.isEmpty else { return }
+        let frames = ["◐", "◓", "◑", "◒"]
+        let spin = frames[busyIndicatorFrame % frames.count]
+        busyIndicatorFrame += 1
+        button.image = nil
+        button.title = " \(spin) \(busyIndicatorBase) "
+    }
+
+    func endBusyIndicator() {
+        busyIndicatorTimer?.invalidate()
+        busyIndicatorTimer = nil
+        busyIndicatorBase = ""
+        guard let button = statusItem?.button else { return }
+        button.image = busyIndicatorPrevImage
+        button.title = busyIndicatorPrevTitle
+        // 强制按最新状态重新选图（刷新期间状态可能已变化）
+        currentIconState = ""
     }
 
     /// 数据采集距今多久（用于让用户判断看到的链路数据是否新鲜）

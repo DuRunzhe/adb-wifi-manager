@@ -493,7 +493,7 @@ TUI 的 **链路质量** 区展示同一组归因指标（两处字段、顺序�
 
 | 指标 | 单位 | 含义与算法 | 评级标准 | 采集方式 |
 |---|---|---|---|---|
-| 延迟 RTT | ms | Mac 对手机 IP 执行 `ping -c 3`，取平均往返 | <20 优秀 / 20–50 一般 / >50 较差 | `ping` |
+| 延迟 RTT | ms | Mac 对手机 IP 执行 `ping -c 12`，取平均往返 | <20 优秀 / 20–50 一般 / >50 较差 | `ping` |
 | 信号 | dBm | 手机侧接收信号强度 RSSI | >-50 极佳 / -50~-60 优秀 / -60~-70 良好 / -70~-80 偏弱 / <-80 很差 | `dumpsys wifi` |
 | 吞吐 · 上限 | MB/s | 协商速率 × 60%（半双工 + 协议开销，理论天花板） | — | 由链路速率推算 |
 | 吞吐 · 平均 | MB/s | 最近 10 分钟**有流量**的采样均值（低于 0.1 显示 `<0.1`） | 与最大值合看 | `netstat` 滑动窗口 |
@@ -526,6 +526,12 @@ TUI 的 **链路质量** 区展示同一组归因指标（两处字段、顺序�
 同一时刻只有一个采集任务。单次采集耗时：Mac 侧缓存命中约 2 秒，需刷新 Mac 侧时约 3.4 秒。
 多设备时每台一份（`NET_DEV_<n>_*`），
 USB 设备会标注「USB 连接 · 无网络往返延迟」并跳过延迟项。
+
+**网络变化时不等 TTL**：`state/netenv.sig` 记录一份极轻量的网络指纹（默认接口 / 网关 /
+本机 IP），每次 `diag` 与守护循环都会比对。换 Wi-Fi、换网段、手机换 IP 或重新连上时，
+指纹或设备集合一变就立刻让缓存失效并强制重采，Mac 侧 300 秒缓存也一并刷新；
+TUI 同时监听 `netenv.sig` / `netinfo.cache` / `netinfo_mac.cache` 的变更自动重绘，
+菜单栏则由 5 秒轮询与菜单打开时的后台刷新接住。
 
 ### 脚本输出协议（App 与脚本的契约）
 
@@ -577,7 +583,10 @@ VIA=known
 | | `NET_DEV_<n>_BATTERY` / `_CHARGING` | 电量 / 是否充电中 |
 | | `NET_MAC_RATE` / `NET_MAC_CHANNEL` / `NET_MAC_RSSI` | Mac 侧 Wi-Fi 链路（全局） |
 | | `NET_MAC_BATTERY` / `NET_MAC_POWER` | Mac 电量（无电池则不输出）与供电状态 |
-| | `NET_MAC_SSID` | Mac 侧 SSID（用于判断手机是否同一 AP）；macOS 15+ 系统打码时为**空值** |
+| | `NET_MAC_IFACE` / `NET_MAC_GATEWAY` | 默认网络接口 / 网关地址 |
+| | `NET_MAC_DNS` / `NET_MAC_SUBNET` | 首选 DNS / 子网掩码 |
+| | `NET_MAC_SECURITY` | Wi-Fi 安全类型（如 `WPA2 Personal`） |
+| | `NET_MAC_SSID` | Mac 侧 SSID（用于判断手机是否同一 AP）；macOS 15+ 系统打码时为**空值**，界面会回退显示手机侧上报的 Wi-Fi 名称并标注来源 |
 | | `NET_CHANNEL_APS` / `NET_CHANNEL_CROWD` | 同信道其他 AP 数 / 竞争等级 `low`·`medium`·`high` |
 | | `NET_CHANNEL_STRONGEST` | 同信道最强干扰：`名称\|信号dBm`；名称打码时只给 `信号dBm`，无则整行不输出 |
 | | `NET_CHANNEL_BEST` | 建议信道：`信道\|该信道AP数` |

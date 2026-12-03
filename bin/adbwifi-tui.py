@@ -168,9 +168,12 @@ class State:
         r = self.raw
         snr = r.get("NET_MAC_SNR", "")
         rtt = r.get("NET_WIFI_RTT_AVG", "")
-        if not snr and not rtt:
+        if not any([snr, rtt, r.get("NET_MAC_RATE"), r.get("NET_MAC_CHANNEL"),
+                    r.get("NET_MAC_PHY"), r.get("NET_MAC_BW"),
+                    r.get("NET_MAC_BAND")]):
             return None
         return {
+            "ssid": r.get("NET_MAC_SSID", ""),
             "phy": r.get("NET_MAC_PHY", ""),
             "bw": r.get("NET_MAC_BW", ""),
             "band": r.get("NET_MAC_BAND", ""),
@@ -227,6 +230,11 @@ class State:
             "band": self.raw.get("NET_MAC_BAND", ""),
             "freq": self.raw.get("NET_MAC_FREQ", ""),
             "rssi": self.raw.get("NET_MAC_RSSI", ""),
+            "iface": self.raw.get("NET_MAC_IFACE", ""),
+            "gateway": self.raw.get("NET_MAC_GATEWAY", ""),
+            "dns": self.raw.get("NET_MAC_DNS", ""),
+            "subnet": self.raw.get("NET_MAC_SUBNET", ""),
+            "security": self.raw.get("NET_MAC_SECURITY", ""),
             "battery": self.raw.get("NET_MAC_BATTERY", ""),
             "power": self.raw.get("NET_MAC_POWER", ""),
         }
@@ -277,15 +285,33 @@ class State:
 
 
 EVENTS_LOG = os.path.join(SUPPORT, "state", "events.log")
+NET_CACHE = os.path.join(SUPPORT, "state", "netinfo.cache")
+NET_MAC_CACHE = os.path.join(SUPPORT, "state", "netinfo_mac.cache")
+NET_ENV_SIG = os.path.join(SUPPORT, "state", "netenv.sig")
+
+
+def _file_seq(path):
+    try:
+        st = os.stat(path)
+        return (st.st_size, st.st_mtime_ns)
+    except OSError:
+        return (0, 0)
 
 
 def event_seq():
     """轻量读取设备事件序号（只 stat 文件，不跑 adb），用于判断是否需要刷新"""
-    try:
-        st = os.stat(EVENTS_LOG)
-        return (st.st_size, st.st_mtime_ns)
-    except OSError:
-        return (0, 0)
+    return _file_seq(EVENTS_LOG)
+
+
+def net_cache_seq():
+    """链路质量缓存与网络指纹的变更标记（只 stat，不跑 adb）。
+
+    diag 会触发后台采集，采集完成后 netinfo.cache 的 mtime 变化；
+    换 Wi-Fi / 换网段时 netenv.sig 先变化。两种变化都要让 TUI 重新诊断，
+    否则界面会停留在旧网络的数据上（最长 60 / 300 秒）。
+    """
+    return (_file_seq(NET_CACHE), _file_seq(NET_MAC_CACHE),
+            _file_seq(NET_ENV_SIG))
 
 
 def collect_state():
@@ -721,25 +747,23 @@ def band_from_freq(freq):
 
 
 def radio_link_text(wq):
-    """拼出「无线链路」一行：PHY · 频段 · 信道（频率）· 带宽。
+    """拼出「链路参数」一行：SSID · PHY · 频段 · 信道宽度。
 
-    以前这几项只写在缓冲悬停提示里，终端界面什么都看不到。
+    信道与频率统一放到「当前状态」行（与菜单栏字段划分一致），
+    不在两行里重复。
     """
     if not wq:
         return ""
     parts = []
+    if wq.get("ssid"):
+        parts.append(wq["ssid"])
     if wq.get("phy"):
         parts.append(wq["phy"])
     _band = band_text(wq.get("band"))
     if _band:
-        parts.append("%s GHz" % _band)
-    if wq.get("channel"):
-        if wq.get("freq"):
-            parts.append("信道 %s（%s MHz）" % (wq["channel"], wq["freq"]))
-        else:
-            parts.append("信道 %s" % wq["channel"])
+        parts.append("频段 %s GHz" % _band)
     if wq.get("bw"):
-        parts.append("带宽 %s MHz" % wq["bw"])
+        parts.append("信道宽度 %s MHz" % wq["bw"])
     return " · ".join(parts)
 
 
@@ -871,6 +895,7 @@ class App:
         self.click_regions = []      # (y, x1, x2, callback)
         self.dev_focus = 0           # 0 = 显示全部设备；N = 只展开第 N 台（1 起）
         self.last_event_seq = (0, 0)
+        self.last_net_seq = net_cache_seq()
 
     # -------------------------- 配色 --------------------------
     def init_colors(self):
@@ -898,6 +923,7 @@ class App:
         self.state = st
         self.issues = diagnose(st)
         self.last_event_seq = event_seq()
+        self.last_net_seq = net_cache_seq()
         self.busy = False
         self.status_msg = "诊断完成  按 R 刷新"
         if self.selected >= len(self.issues):
@@ -1052,62 +1078,146 @@ class App:
                         curses.color_pair(C_WARN) if note else curses.color_pair(C_DIM))
             y += 1
 
+            # Wi-Fi 名称 / 网关 / DNS / 子网 / 安全类型：与菜单栏「连接环境」同源
+            ml = st.mac_link
+            _wifi_name = ml["ssid"]
+            _from_phone = False
+            if not _wifi_name:
+                for _d in st.dev_links:
+                    if _d["ssid"]:
+                        _wifi_name = _d["ssid"]
+                        _from_phone = True
+                        break
+            if _wifi_name:
+                self.addstr(y, 2, "Wi-Fi 名称: %s%s" % (
+                    _wifi_name, "（来自手机）" if _from_phone else ""),
+                    curses.color_pair(C_DIM))
+            else:
+                self.addstr(y, 2, "Wi-Fi 名称: 不可读（macOS 隐私限制）",
+                            curses.color_pair(C_DIM))
+            y += 1
+            _net_parts = []
+            if ml["iface"]:
+                _net_parts.append("接口 %s" % ml["iface"])
+            if ml["gateway"]:
+                _net_parts.append("网关 %s" % ml["gateway"])
+            if ml["dns"]:
+                _net_parts.append("DNS %s" % ml["dns"])
+            if _net_parts:
+                self.addstr(y, 2, " · ".join(_net_parts), curses.color_pair(C_DIM))
+                y += 1
+            _link_parts = []
+            if ml["subnet"]:
+                _link_parts.append("子网掩码 %s" % ml["subnet"])
+            if ml["security"]:
+                _link_parts.append("安全 %s" % ml["security"])
+            if _link_parts:
+                self.addstr(y, 2, " · ".join(_link_parts), curses.color_pair(C_DIM))
+                y += 1
+
+            # Mac 电量属于供电状态，放在环境区；不混进下面的网络质量行
+            if ml["battery"]:
+                _pw = {"charging": "充电中", "charged": "已充满",
+                       "ac": "外接电源"}.get(ml["power"], "使用电池")
+                self.addstr(y, 2, "Mac 电量 %s%%（%s）" % (ml["battery"], _pw),
+                            curses.color_pair(C_DIM))
+                y += 1
+
             # 纯 Wi-Fi 质量（Mac ↔ AP）：与 adb 链路分开，所有无线设备都受它影响
             wq = st.wifi_quality
             if wq:
-                # 无线链路物理参数：以前只在菜单栏的 tooltip 里，终端看不到
+                # 与菜单栏同一个区块标题，避免把电脑侧指标误读成手机链路
+                if y < h - 6:
+                    self.addstr(y, 1, "Wi-Fi 质量（电脑 ↔ 路由器，不含手机）",
+                                curses.color_pair(C_TITLE) | curses.A_BOLD)
+                    y += 1
+                # 链路物理参数：以前只在菜单栏的 tooltip 里，终端看不到
                 _link = radio_link_text(wq)
                 if _link and y < h - 6:
-                    self.addstr(y, 2, "无线链路 %s" % _link, curses.color_pair(C_DIM))
+                    self.addstr(y, 2, "链路参数 %s" % _link, curses.color_pair(C_DIM))
                     y += 1
-                # 带宽三口径：理论峰值 / 当前协商 / 实际可用
+                # 可用带宽：理论峰值 / 实际可用。当前协商已在下面「当前状态」行，不重复。
                 try:
                     _theo = float(wq["theo"])
-                    _now = float(wq["rate_now"])
                     _us = float(wq["rate_usable"])
                     _ra = int(float(wq["rate_ratio"]))
                     _rl = "接近满速" if _ra >= 80 else ("部分降级" if _ra >= 50 else "严重降级")
                     _rs = 3 if _ra >= 80 else (2 if _ra >= 50 else 1)
-                    self.addstr(y, 2, "带宽 %s 理论 %.0f MB/s · 当前协商 %.1f MB/s · 实际可用 %.0f MB/s（达成率 %d%% %s）" % (
-                        meter(_rs, 3), _theo / 8, _now / 8, _us / 8, _ra, _rl),
+                    self.addstr(y, 2, "可用带宽 %s 理论 %.0f MB/s · 实际可用 %.0f MB/s（达成率 %d%% %s）" % (
+                        meter(_rs, 3), _theo / 8, _us / 8, _ra, _rl),
                         curses.color_pair(C_INFO))
                     y += 1
                 except ValueError:
                     pass
-            if wq and wq["snr"]:
-                try:
-                    _snr = float(wq["snr"])
-                    _sstep, _slbl = snr_grade(_snr)
-                    # PHY / 带宽已经在上面的「无线链路」行给过，这里只说信噪比
-                    self.addstr(y, 2, "Wi-Fi 信噪比 %.0f dB %s" % (
-                        _snr, meter(_sstep, 5)), curses.color_pair(C_INFO))
-                    y += 1
-                    if wq["rtt"]:
+                if wq["snr"]:
+                    try:
+                        _snr = float(wq["snr"])
+                        _sstep, _slbl = snr_grade(_snr)
+                        # PHY / 信道宽度已经在上面的「链路参数」行给过，这里只说信噪比
+                        self.addstr(y, 2, "Wi-Fi 信噪比 %.0f dB %s %s" % (
+                            _snr, meter(_sstep, 5), _slbl),
+                            curses.color_pair(C_INFO))
+                        y += 1
+                    except ValueError:
+                        pass
+                if wq["rtt"]:
+                    try:
                         _r = float(wq["rtt"])
                         _rs, _rl = wifi_rtt_grade(_r)
-                        _jd = ""
+                        self.addstr(y, 2, "  Wi-Fi 延迟 %.1f ms %s %s" % (
+                            _r, meter(_rs, 3), _rl), curses.color_pair(C_DIM))
+                        y += 1
+                        # 与菜单栏 wifi.rtt.line.full 一致：最小 / 最大 / 抖动都有单位
+                        _detail = []
+                        if wq["rtt_min"]:
+                            _detail.append("最小 %s ms" % wq["rtt_min"])
+                        if wq["rtt_max"]:
+                            _detail.append("最大 %s ms" % wq["rtt_max"])
                         if wq["jitter"]:
                             try:
-                                _jd = " · 抖动 %.1f ms %s" % (
-                                    float(wq["jitter"]), jitter_grade(float(wq["jitter"])))
+                                _jv = float(wq["jitter"])
+                                _detail.append("抖动 %.1f ms %s" % (
+                                    _jv, jitter_grade(_jv)))
                             except ValueError:
                                 pass
-                        self.addstr(y, 2, "  Wi-Fi 延迟 %.1f ms %s%s" % (
-                            _r, meter(_rs, 3), _jd), curses.color_pair(C_DIM))
-                        y += 1
-                    elif wq["loss"] and y < h - 6:
-                        # 网关禁 ICMP 时全丢包：明确说"没有回应"，而不是什么都不显示
-                        self.addstr(y, 2, "  Wi-Fi 延迟 网关没有回应（丢包 %s%%）" % wq["loss"],
-                                    curses.color_pair(C_WARN))
-                        y += 1
-                except ValueError:
-                    pass
+                        if wq["loss"] and wq["loss"] not in ("0", "0.0"):
+                            _detail.append("丢包 %s%%" % wq["loss"])
+                        if _detail and y < h - 6:
+                            self.addstr(y, 4, " · ".join(_detail),
+                                        curses.color_pair(C_DIM))
+                            y += 1
+                    except ValueError:
+                        pass
+                elif wq["loss"] and y < h - 6:
+                    # 网关禁 ICMP 时全丢包：明确说"没有回应"，而不是什么都不显示
+                    self.addstr(y, 2, "  Wi-Fi 延迟 网关没有回应（丢包 %s%%）" % wq["loss"],
+                                curses.color_pair(C_WARN))
+                    y += 1
+
+                # 电脑这一端：协商速率 / 信号 / 信道（与菜单栏同一组字段和单位）
+                _mac_parts = []
+                if ml["rate"]:
+                    try:
+                        _mac_parts.append("协商 %s Mbps（≈ %s MB/s）" % (
+                            ml["rate"], link_rate_text(float(ml["rate"]))))
+                    except ValueError:
+                        _mac_parts.append("协商 %s Mbps" % ml["rate"])
+                if ml["rssi"]:
+                    _mac_parts.append("信号 %s dBm" % ml["rssi"])
+                if ml["channel"]:
+                    _mac_parts.append(
+                        "信道 %s（中心频率 %s MHz）" % (ml["channel"], ml["freq"])
+                        if ml["freq"] else "信道 %s" % ml["channel"])
+                if _mac_parts and y < h - 6:
+                    self.addstr(y, 2, "当前状态：" + " · ".join(_mac_parts),
+                                curses.color_pair(C_DIM))
+                    y += 1
 
             # 信道拥塞：信号好但速度慢时的头号嫌疑
             cc = st.channel_crowd
             if cc:
                 _lbl = {"low": "空闲", "medium": "一般", "high": "拥挤"}.get(cc["crowd"], "?")
-                _txt = "同信道 AP: %d 个（%s）" % (cc["aps"], _lbl)
+                _txt = "同信道 AP：%d 个（%s）" % (cc["aps"], _lbl)
                 _attr = (curses.color_pair(C_WARN) if cc["crowd"] == "high"
                          else curses.color_pair(C_DIM))
                 self.addstr(y, 2, _txt, _attr)
@@ -1140,11 +1250,12 @@ class App:
         #      短布局只留关键数字，宽终端才追加「评级 + 说明」
         #   2) 行数：菜单栏能无限纵向展开，TUI 固定屏。每台设备严格 3 行
         #      （名称 / 延迟+信号 / 吞吐），超出的设备数按剩余高度截断并提示
-        #   3) 单位：表头统一声明，行内不重复 mm/dBm/MB/s，省出宽度给评级
+        #   3) 单位：表头给出列含义，**行内也带单位**——窄终端会把表头裁掉，
+        #      只靠表头会出现「延迟 12.3」这种不知道是 ms 还是秒的纯数字。
         links = st.dev_links
         if links:
-            self.addstr(y, 1, "网络速度", curses.color_pair(C_TITLE) | curses.A_BOLD)
-            unit_txt = "延迟 ms · 信号 dBm · 速度 MB/s"
+            self.addstr(y, 1, "链路质量", curses.color_pair(C_TITLE) | curses.A_BOLD)
+            unit_txt = "延迟 ms · 信号 dBm · 传输速度 MB/s"
             if dwidth(unit_txt) + 12 < w:
                 self.addstr(y, 11, unit_txt, curses.color_pair(C_DIM))
             # 设备聚焦提示：聚焦时显示「只看 2/3」，否则在设备多时提示可以按数字
@@ -1165,7 +1276,10 @@ class App:
                 if d["transport"] != "wifi":
                     return 2              # 名称 + USB 直连
                 n += 1                    # 吞吐行
-                if d["ssid"] and w >= 78:
+                # 与下面实际渲染条件保持一致：读不到 SSID 时，频段 / 信道 / BSSID
+                # 仍会占一行，预算必须算进去，否则会挤压诊断区。
+                if ((d["ssid"] or d.get("channel") or d.get("freq")
+                     or d.get("bssid")) and w >= 78):
                     n += 1                # AP 行（窄终端不显示）
                 return n
 
@@ -1216,19 +1330,20 @@ class App:
                     y += 1
                     continue
 
-                # 2) 延迟 + 信号 合并一行：窄终端只给数值，宽终端追加「量表 + 等级词」
+                # 2) 延迟 + 信号 合并一行：行内始终带 ms / dBm，
+                #    宽终端再追加「量表 + 等级词」
                 segs, rtt_val = [], None
                 if d["rtt"]:
                     try:
                         rtt_val = float(d["rtt"])
-                        segs.append("延迟 %.1f" % rtt_val)
+                        segs.append("延迟 %.1f ms" % rtt_val)
                         if w >= 96:
                             _, lbl, mtr = rtt_level(rtt_val)
                             segs[-1] += " %s %s" % (mtr, lbl)
                     except ValueError:
                         pass
                 if d["rssi"]:
-                    segs.append("信号 %s" % d["rssi"])
+                    segs.append("信号 %s dBm" % d["rssi"])
                     try:
                         if w >= 96:
                             _, lbl, mtr = signal_level(float(d["rssi"]))
@@ -1257,7 +1372,7 @@ class App:
                         peak_v = 0.0
 
                     if avg_v <= 0 and peak_v <= 0:
-                        line3 = "速度 上限 %s MB/s · 暂无传输（健康 ≥30%%上限）" % ceiling
+                        line3 = "传输速度 上限 %s MB/s · 暂无传输（健康 ≥30%%上限）" % ceiling
                         attr3 = curses.color_pair(C_DIM)
                         usage = None
                     else:
@@ -1266,12 +1381,14 @@ class App:
                         usage, grade = throughput_grade(peak_v, ceiling_mbps)
                         # 宽度不足时省略均值（它变化最慢、参考价值最低）
                         if w >= 96:
-                            line3 = "速度 上限 %s MB/s · 平均 %s · 最大 %s" % (
+                            line3 = "传输速度 上限 %s MB/s · 平均 %s · 最大 %s" % (
                                 ceiling, avg_txt, peak_txt)
                         elif w >= 78:
-                            line3 = "速度 上限 %s MB/s · 最大 %s" % (ceiling, peak_txt)
+                            line3 = "传输速度 上限 %s MB/s · 最大 %s" % (
+                                ceiling, peak_txt)
                         else:
-                            line3 = "速度 上限 %s MB/s · 峰值 %s" % (ceiling, peak_txt)
+                            line3 = "传输速度 上限 %s MB/s · 峰值 %s" % (
+                                ceiling, peak_txt)
                         if grade and w >= 78:
                             # 明确的"占上限"而不是裸百分数
                             line3 += "（%s，占上限 %.0f%%）" % (
@@ -1292,7 +1409,7 @@ class App:
                             parts = d["bssid"].split(":")
                             bssid_short = ("…" + ":".join(parts[-2:])
                                            if len(parts) >= 2 else d["bssid"])
-                        line_ap = "AP %s · %s · 信道 %s（%s MHz）· BSSID %s" % (
+                        line_ap = "AP %s · %s · 信道 %s（中心频率 %s MHz）· BSSID %s" % (
                             d["ssid"] or "-", (band_from_freq(d.get("freq")) + " GHz"
                                                if band_from_freq(d.get("freq")) else "-"),
                             d["channel"] or "-", d["freq"] or "-", bssid_short)
@@ -1311,26 +1428,6 @@ class App:
             if hidden > 0 and y < h - 7:
                 self.addstr(y, 4, "…另有 %d 台设备（终端高度不足，放大窗口可显示）" % hidden,
                             curses.color_pair(C_DIM))
-                y += 1
-
-            # Mac 侧（全局）：协商速率保留 Mbps 原值 + MB/s 参考，
-            # 与菜单栏「更多信息 → 网络链路」的 Mac 口径一致
-            ml = st.mac_link
-            if ml["rate"] and y < h - 6:
-                try:
-                    mac_rate = "%s Mbps（≈ %s MB/s）" % (
-                        ml["rate"], link_rate_text(float(ml["rate"])))
-                except ValueError:
-                    mac_rate = ml["rate"]
-                mac = "Mac  最高速度 %s · 信号 %s · 信道 %s" % (
-                    mac_rate, ml["rssi"] or "-",
-                    ("%s（%s MHz）" % (ml["channel"], ml["freq"])
-                     if ml.get("channel") and ml.get("freq") else (ml["channel"] or "-")))
-                if ml["battery"]:
-                    pw = {"charging": "充电中", "charged": "已充满",
-                          "ac": "外接电源"}.get(ml["power"], "使用电池")
-                    mac += " · 电量 %s%%（%s）" % (ml["battery"], pw)
-                self.addstr(y, 2, mac, curses.color_pair(C_DIM))
                 y += 1
 
         # mDNS 被屏蔽时给出醒目横幅
@@ -1934,6 +2031,7 @@ def main_loop(stdscr):
 
     last_draw = 0
     last_event_check = 0
+    last_net_check = 0
     while app.running:
         now = time.time()
 
@@ -1943,6 +2041,14 @@ def main_loop(stdscr):
             last_event_check = now
             if event_seq() != app.last_event_seq:
                 last_draw = 0          # 强制重绘
+                app.refresh_async()
+
+        # 网络变化 / 后台采集完成：netinfo.cache 或 netenv.sig 一变就重新诊断。
+        # 之前只在 adb 设备事件时刷新，换 Wi-Fi 后界面要等 60/300 秒才更新。
+        if not app.busy and now - last_net_check > 1.0:
+            last_net_check = now
+            if net_cache_seq() != app.last_net_seq:
+                last_draw = 0
                 app.refresh_async()
 
         if now - last_draw > 0.5:
@@ -2037,20 +2143,57 @@ def cli_fallback():
     print("mDNS:", {"ok": "可用", "legacy": "无广播（传统模式，正常）",
                     "stalled": "曾卡死已恢复",
                     "flaky": "无响应重试中", "blocked": "被屏蔽"}.get(_ms, "未知"))
+    # Wi-Fi 名称 / 网关 / DNS / 子网 / 安全类型
+    ml = st.mac_link
+    _wifi_name = ml["ssid"]
+    _from_phone = False
+    if not _wifi_name:
+        for _d in st.dev_links:
+            if _d["ssid"]:
+                _wifi_name = _d["ssid"]
+                _from_phone = True
+                break
+    if _wifi_name:
+        print("Wi-Fi 名称: %s%s" % (
+            _wifi_name, "（来自手机）" if _from_phone else ""))
+    else:
+        print("Wi-Fi 名称: 不可读（macOS 隐私限制）")
+    _net_parts = []
+    if ml["iface"]:
+        _net_parts.append("接口 %s" % ml["iface"])
+    if ml["gateway"]:
+        _net_parts.append("网关 %s" % ml["gateway"])
+    if ml["dns"]:
+        _net_parts.append("DNS %s" % ml["dns"])
+    if _net_parts:
+        print(" · ".join(_net_parts))
+    _link_parts = []
+    if ml["subnet"]:
+        _link_parts.append("子网掩码 %s" % ml["subnet"])
+    if ml["security"]:
+        _link_parts.append("安全 %s" % ml["security"])
+    if _link_parts:
+        print(" · ".join(_link_parts))
+    # Mac 电量属于供电状态，不混进下面的网络质量行
+    if ml["battery"]:
+        _pw = {"charging": "充电中", "charged": "已充满",
+               "ac": "外接电源"}.get(ml["power"], "使用电池")
+        print("Mac 电量: %s%%（%s）" % (ml["battery"], _pw))
     # 纯 Wi-Fi 质量（Mac ↔ AP）
     wq = st.wifi_quality
     if wq:
+        print("Wi-Fi 质量（电脑 ↔ 路由器，不含手机）:")
         _link = radio_link_text(wq)
         if _link:
-            print("无线链路:", _link)
+            print("链路参数:", _link)
     if wq and wq["theo"]:
         try:
-            _t = float(wq["theo"]); _n = float(wq["rate_now"])
+            _t = float(wq["theo"])
             _u = float(wq["rate_usable"]); _r = int(float(wq["rate_ratio"]))
             _lb = "接近满速" if _r >= 80 else ("部分降级" if _r >= 50 else "严重降级")
             _s = 3 if _r >= 80 else (2 if _r >= 50 else 1)
-            print("带宽: %s 理论 %.0f MB/s · 当前协商 %.1f MB/s · 实际可用 %.0f MB/s（达成率 %d%% %s）" % (
-                meter(_s, 3), _t / 8, _n / 8, _u / 8, _r, _lb))
+            print("可用带宽: %s 理论 %.0f MB/s · 实际可用 %.0f MB/s（达成率 %d%% %s）" % (
+                meter(_s, 3), _t / 8, _u / 8, _r, _lb))
         except ValueError:
             pass
     if wq and wq["snr"]:
@@ -2058,34 +2201,59 @@ def cli_fallback():
             _snr = float(wq["snr"])
             _ss, _sl = snr_grade(_snr)
             print("Wi-Fi 信噪比: %.0f dB %s %s" % (_snr, meter(_ss, 5), _sl))
-            if wq["rtt"]:
-                _r = float(wq["rtt"])
-                _rs, _rl = wifi_rtt_grade(_r)
-                _extra = ""
-                if wq["jitter"]:
-                    _extra = " · 抖动 %s ms %s" % (
-                        wq["jitter"], jitter_grade(float(wq["jitter"])))
-                print("      延迟 %.1f ms %s %s%s" % (_r, meter(_rs, 3), _rl, _extra))
-            elif wq["loss"]:
-                print("      延迟 网关没有回应（丢包 %s%%）" % wq["loss"])
         except ValueError:
             pass
+    if wq and wq["rtt"]:
+        try:
+            _r = float(wq["rtt"])
+            _rs, _rl = wifi_rtt_grade(_r)
+            _detail = []
+            if wq["rtt_min"]:
+                _detail.append("最小 %s ms" % wq["rtt_min"])
+            if wq["rtt_max"]:
+                _detail.append("最大 %s ms" % wq["rtt_max"])
+            if wq["jitter"]:
+                _detail.append("抖动 %s ms %s" % (
+                    wq["jitter"], jitter_grade(float(wq["jitter"]))))
+            _extra = "（" + " · ".join(_detail) + "）" if _detail else ""
+            print("      Wi-Fi 延迟 %.1f ms %s %s%s" % (_r, meter(_rs, 3), _rl, _extra))
+        except ValueError:
+            pass
+    elif wq and wq["loss"]:
+        print("      Wi-Fi 延迟 网关没有回应（丢包 %s%%）" % wq["loss"])
+    if wq:
+        _mac_parts = []
+        if ml["rate"]:
+            try:
+                _mac_parts.append("协商 %s Mbps（≈ %s MB/s）" % (
+                    ml["rate"], link_rate_text(float(ml["rate"]))))
+            except ValueError:
+                _mac_parts.append("协商 %s Mbps" % ml["rate"])
+        if ml["rssi"]:
+            _mac_parts.append("信号 %s dBm" % ml["rssi"])
+        if ml["channel"]:
+            _mac_parts.append("信道 %s（中心频率 %s MHz）" % (ml["channel"], ml["freq"])
+                            if ml["freq"] else "信道 %s" % ml["channel"])
+        if _mac_parts:
+            print("      当前状态：" + " · ".join(_mac_parts))
     # 信道拥塞：信号好但延迟抖动大时，最常见的根因
     cc = st.channel_crowd
     if cc:
         _lbl = {"low": "空闲", "medium": "一般", "high": "拥挤"}.get(cc["crowd"], "?")
-        print("同信道 AP: %d 个（%s）" % (cc["aps"], _lbl))
+        print("同信道 AP：%d 个（%s）" % (cc["aps"], _lbl))
         if cc["crowd"] == "high":
             _st = cc["strongest"].replace("|", " ")
             _bs = cc["best"].replace("|", "（空闲 ")
-            print("      最强干扰 %s dBm · 建议换到信道 %s 个 AP）" % (_st, _bs)
-                  if _st else "      建议换到更空闲的信道")
+            if _st:
+                print("      最强干扰 %s dBm · 建议换到信道 %s 个 AP）" % (_st, _bs))
+            else:
+                print("      建议换到更空闲的信道")
     # 链路质量摘要：与交互界面同一份数据、同一套评级，纯文本下给一行精简版
     links = st.dev_links
     if links:
         avg, peak = st.rate_stats
         print()
-        print("网络速度:")
+        print("链路质量:")
         for d in links:
             head = "  " + d["serial"] + ((" · " + d["model"]) if d["model"] else "")
             if d["transport"] != "wifi":
@@ -2132,12 +2300,12 @@ def cli_fallback():
                 except ValueError:
                     peak_v = 0.0
                 if avg_v <= 0 and peak_v <= 0:
-                    print("    速度 上限 %s MB/s · 暂无传输（≥30%% / 10-30%% / <10%% 分档）"
+                    print("    传输速度 上限 %s MB/s · 暂无传输（≥30%% / 10-30%% / <10%% 分档）"
                           % ceil_txt)
                 else:
                     avg_txt = "<0.1" if avg_v < 0.8 else link_rate_text(avg_v)
                     usage_v, grade = throughput_grade(peak_v, ceil)
-                    print("    速度 上限 %s MB/s · 平均 %s MB/s · 最大 %s MB/s（%s %.0f%%）" % (
+                    print("    传输速度 上限 %s MB/s · 平均 %s MB/s · 最大 %s MB/s（%s %.0f%%）" % (
                         ceil_txt, avg_txt, link_rate_text(peak_v),
                         grade or "-", usage_v or 0))
             if d["ssid"] or d.get("channel") or d.get("freq") or d.get("bssid"):
@@ -2146,7 +2314,7 @@ def cli_fallback():
                     bparts = d["bssid"].split(":")
                     bssid_short = ("…" + ":".join(bparts[-2:])
                                    if len(bparts) >= 2 else d["bssid"])
-                print("    AP %s · %s · 信道 %s（%s MHz）· BSSID %s" % (
+                print("    AP %s · %s · 信道 %s（中心频率 %s MHz）· BSSID %s" % (
                     d["ssid"] or "-", (band_from_freq(d.get("freq")) + " GHz"
                                        if band_from_freq(d.get("freq")) else "-"),
                     d["channel"] or "-", d["freq"] or "-", bssid_short))

@@ -494,7 +494,7 @@ set of metrics (same fields, order and units, same data source):
 
 | Metric | Unit | Meaning and method | Grade | Source |
 |---|---|---|---|---|
-| Latency (RTT) | ms | `ping -c 3` from Mac to the phone IP, average round trip | <20 good / 20–50 fair / >50 poor | `ping` |
+| Latency (RTT) | ms | `ping -c 12` from Mac to the phone IP, average round trip | <20 good / 20–50 fair / >50 poor | `ping` |
 | Signal | dBm | Phone-side RSSI | >-50 excellent / -50~-60 good / -60~-70 ok / -70~-80 weak / <-80 very weak | `dumpsys wifi` |
 | Throughput · ceiling | MB/s | Negotiated rate × 60% (half-duplex + overhead) | — | derived |
 | Throughput · avg | MB/s | Mean of samples **with traffic** over the last 10 minutes (`<0.1` when negligible) | read with peak | `netstat` sliding window |
@@ -533,6 +533,13 @@ atomic `mkdir` lock guarantees a single collector at a time. One collection take
 when the Mac-side cache is warm and about 3.4 s when it needs refreshing. With multiple
 devices each one gets its own entry (`NET_DEV_<n>_*`); USB devices are labelled "USB connection · no network
 round-trip" and skip the latency item.
+
+**Network changes skip the TTL**: `state/netenv.sig` stores a very cheap network fingerprint
+(default interface / gateway / local IP) that every `diag` and daemon loop compares. Switching
+Wi-Fi networks or subnets, a phone changing IP, or a device reconnecting invalidates the cache
+and forces an immediate re-sample (including the Mac-side 300 s cache). The TUI also watches
+`netenv.sig` / `netinfo.cache` / `netinfo_mac.cache` and redraws by itself, while the menu bar
+is covered by its 5 s poll and the background refresh performed when the menu opens.
 
 ### Script Output Protocol (the app ⇄ script contract)
 
@@ -586,7 +593,10 @@ so many devices cannot trigger a network storm.
 | | `NET_DEV_<n>_BATTERY` / `_CHARGING` | Battery level / charging flag |
 | | `NET_MAC_RATE` / `NET_MAC_CHANNEL` / `NET_MAC_RSSI` | Mac-side Wi-Fi link (global) |
 | | `NET_MAC_BATTERY` / `NET_MAC_POWER` | Mac battery (omitted when absent) and power state |
-| | `NET_MAC_SSID` | Mac-side SSID (same-AP check); **empty** when macOS 15+ redacts it |
+| | `NET_MAC_IFACE` / `NET_MAC_GATEWAY` | Default network interface / gateway address |
+| | `NET_MAC_DNS` / `NET_MAC_SUBNET` | Primary DNS / subnet mask |
+| | `NET_MAC_SECURITY` | Wi-Fi security type (e.g. `WPA2 Personal`) |
+| | `NET_MAC_SSID` | Mac-side SSID (same-AP check); **empty** when macOS 15+ redacts it — the UI then falls back to the phone-reported Wi-Fi name and labels its source |
 | | `NET_CHANNEL_APS` / `NET_CHANNEL_CROWD` | Same-channel AP count / congestion `low`·`medium`·`high` |
 | | `NET_CHANNEL_STRONGEST` | Strongest same-channel interferer: `name\|signal dBm`; signal only when the name is redacted; line omitted when unknown |
 | | `NET_CHANNEL_BEST` | Suggested channel: `channel\|AP count on it` |

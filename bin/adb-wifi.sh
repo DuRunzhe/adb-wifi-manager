@@ -163,6 +163,14 @@ all_serial() {
     printf '%s\n' "$raw" | awk 'NR>1 && $2!="" {print $1}'
 }
 
+# 只返回状态为 device 的序列号。链路采集专用：offline / unauthorized 设备
+# 上跑 dumpsys 会白等 15 秒超时，而且它们本来也没有可用的链路指标。
+online_serial() {
+    local raw
+    raw=$(tmo 10 "$ADB_BIN" devices 2>/dev/null)
+    printf '%s\n' "$raw" | awk 'NR>1 && $2=="device" {print $1}'
+}
+
 # 记录成功连接的端点
 remember_endpoint() {
     local ep="$1"
@@ -1991,6 +1999,60 @@ fmt_rate() {
 NETINFO_CACHE="$STATE_DIR/netinfo.cache"
 NETINFO_TTL="${NETINFO_TTL:-60}"
 
+# ------------------------------------------------- 网络变化自动刷新
+#
+# 60 / 300 秒 TTL 只能保证「最多等这么久」，但换 Wi-Fi、换网段、手机重新连上时，
+# 用户期望立刻看到新数据。这里维护一份极轻量的网络指纹（默认接口 / 网关 / 本机 IP），
+# 每次 diag 与守护循环都比对一次；指纹变化就忽略 TTL 强制重采，并连同 Mac 侧缓存
+# （无线链路 / 带宽 / 信号）一起刷新。
+#
+# 指纹只读路由表和接口地址（实测 <20ms），不调用 system_profiler / adb，
+# 因此可以放在 diag 这种每几秒一次的路径上。
+NET_ENV_SIG="$STATE_DIR/netenv.sig"
+
+net_env_signature() {
+    local route_out iface gw ip
+    # 只起一次 route：diag 每几秒就会被调用，能省一个进程就省一个
+    route_out=$(route -n get default 2>/dev/null)
+    iface=$(printf '%s\n' "$route_out" | awk '/interface:/{print $2; exit}')
+    gw=$(printf '%s\n' "$route_out" | awk '/gateway:/{print $2; exit}')
+    [ -z "$iface" ] && return 0
+    ip=$(ipconfig getifaddr "$iface" 2>/dev/null || true)
+    printf 'IFACE=%s\nGATEWAY=%s\nIP=%s\n' "$iface" "${gw:-}" "${ip:-}"
+}
+
+# 只比较，不写入：采集成功后才由 net_env_mark 落盘。
+# 这样「抢锁失败 / 采集失败」时下一次还会重试，不会把变化当成已处理。
+net_env_changed() {
+    local sig="$1" old=""
+    [ -f "$NET_ENV_SIG" ] && old=$(cat "$NET_ENV_SIG" 2>/dev/null)
+    [ "$sig" = "$old" ] && return 1
+    return 0
+}
+
+net_env_mark() {
+    local old=""
+    [ -f "$NET_ENV_SIG" ] && old=$(cat "$NET_ENV_SIG" 2>/dev/null)
+    [ "$1" = "$old" ] && return 0
+    printf '%s\n' "$1" > "$NET_ENV_SIG.tmp.$$" 2>/dev/null \
+        && mv -f "$NET_ENV_SIG.tmp.$$" "$NET_ENV_SIG" 2>/dev/null \
+        || rm -f "$NET_ENV_SIG.tmp.$$"
+}
+
+# 设备集合变化（插拔 / 换 IP / 重连）也要立刻重采设备侧缓存，
+# 否则 TUI 会继续显示已经断开的设备。由 netinfo_maybe_refresh 的第二个参数
+# devs_known=1 控制是否比较（调用方明确知道当前设备集合，即使为空）；
+# 守护循环不传，避免每轮多起一个 adb。
+netinfo_devs_changed() {
+    local devs="$1" cached current
+    [ -f "$NETINFO_CACHE" ] || return 0
+    cached=$(grep '^NET_DEV_[0-9]*_SERIAL=' "$NETINFO_CACHE" 2>/dev/null \
+        | cut -d= -f2- | sort | tr '\n' ',')
+    current=$(printf '%s' "$devs" | tr ',' '\n' | sed '/^$/d' | sort | tr '\n' ',')
+    [ "$cached" = "$current" ] && return 1
+    return 0
+}
+
 # 信道号 → 中心频率（MHz）。2.4G / 5G / 6G 的信道编号互相重叠，
 # 必须同时给频段才能解出唯一的频率，所以 band 是必填参数（2 / 5 / 6）。
 net_channel_to_freq() {
@@ -2372,6 +2434,7 @@ net_channel_scan() {
 
 net_mac_link_collect() {
     local age=999999 mtime sp sp_full mac_ch mac_rate mac_rssi mac_ssid
+    local mac_security mac_iface mac_gateway mac_dns mac_subnet route_out
     if [ -f "$NETINFO_MAC_CACHE" ]; then
         mtime=$(stat -f %m "$NETINFO_MAC_CACHE" 2>/dev/null || echo 0)
         age=$(( $(date +%s) - mtime ))
@@ -2392,6 +2455,12 @@ net_mac_link_collect() {
         # NET_MAC_BAND / NET_MAC_FREQ 是后加的：旧缓存里没有会让「无线链路」行
         # 一直只显示信道号，看起来像新功能没生效。
         case "$(grep -c '^NET_MAC_BAND=' "$NETINFO_MAC_CACHE" 2>/dev/null)" in
+            1) ;;
+            *) age=$NETINFO_MAC_TTL ;;
+        esac
+        # 网关 / DNS / 子网 / 安全类型是后加的，旧缓存缺这些字段会让新的
+        # 「连接环境」一整块缺失，视为失效强制重采。
+        case "$(grep -c '^NET_MAC_GATEWAY=' "$NETINFO_MAC_CACHE" 2>/dev/null)" in
             1) ;;
             *) age=$NETINFO_MAC_TTL ;;
         esac
@@ -2417,6 +2486,15 @@ net_mac_link_collect() {
         mac_ch=$(printf '%s' "$sp" | sed -n 's/.*Channel: \([0-9]*\).*/\1/p' | head -1)
         mac_rate=$(printf '%s' "$sp" | sed -n 's/.*Transmit Rate: \([0-9]*\).*/\1/p' | head -1)
         mac_rssi=$(printf '%s' "$sp" | sed -n 's/.*Signal \/ Noise: \(-\{0,1\}[0-9]*\).*/\1/p' | head -1)
+        mac_security=$(printf '%s' "$sp" | sed -n 's/.*Security: *\(.*\)$/\1/p' | head -1)
+        # 网络环境：网关 / DNS / 子网掩码。都是轻量命令，但只在 Mac 缓存过期时跑。
+        route_out=$(route -n get default 2>/dev/null)
+        mac_iface=$(printf '%s\n' "$route_out" | awk '/interface:/{print $2; exit}')
+        [ -n "$mac_iface" ] || mac_iface=en0
+        mac_gateway=$(printf '%s\n' "$route_out" | awk '/gateway:/{print $2; exit}')
+        mac_subnet=$(ipconfig getoption "$mac_iface" subnet_mask 2>/dev/null || true)
+        mac_dns=$(scutil --dns 2>/dev/null \
+            | sed -n 's/.*nameserver\[[0-9]*\] : \([0-9.]*\)$/\1/p' | head -1)
         if [ -n "$mac_rate" ] || [ -n "$mac_ch" ]; then
             # 信道拥塞检测：复用同一次 system_profiler 结果，额外做一次扫描
             local chan_scan wifi_q
@@ -2429,6 +2507,11 @@ net_mac_link_collect() {
                 echo "NET_MAC_CHANNEL=$mac_ch"
                 echo "NET_MAC_RATE=$mac_rate"
                 echo "NET_MAC_RSSI=$mac_rssi"
+                echo "NET_MAC_IFACE=$mac_iface"
+                echo "NET_MAC_GATEWAY=$mac_gateway"
+                echo "NET_MAC_DNS=$mac_dns"
+                echo "NET_MAC_SUBNET=$mac_subnet"
+                echo "NET_MAC_SECURITY=$mac_security"
                 [ -n "$chan_scan" ] && printf '%s\n' "$chan_scan"
                 [ -n "$wifi_q" ] && printf '%s\n' "$wifi_q"
             } > "$NETINFO_MAC_CACHE.tmp.$$" 2>/dev/null \
@@ -2446,7 +2529,7 @@ net_info_collect() {
     local budget="${NETINFO_BUDGET:-30}"   # 设备侧采集总预算（秒）
 
     started=$(date +%s)
-    for serial in $(all_serial); do
+    for serial in $(online_serial); do
         # 总预算保护：单台已有 15 秒超时，多台串行时仍可能叠加。
         # 超过预算就停止采集剩余设备，宁可少几台也不让菜单栏/调用方长时间等待。
         now=$(date +%s); elapsed=$((now - started))
@@ -2481,12 +2564,21 @@ net_info_collect() {
 NETINFO_LOCK="$STATE_DIR/netinfo.lock"
 
 netinfo_maybe_refresh() {
-    local age=999999 mtime
+    local devs="${1:-}" devs_known="${2:-0}"
+    local age=999999 mtime sig force_all=0 force_dev=0
+
+    sig=$(net_env_signature)
+    [ -n "$sig" ] || sig="unknown"
+    net_env_changed "$sig" && force_all=1
+    [ "$devs_known" = "1" ] && netinfo_devs_changed "$devs" && force_dev=1
+
     if [ -f "$NETINFO_CACHE" ]; then
         mtime=$(stat -f %m "$NETINFO_CACHE" 2>/dev/null || echo 0)
         age=$(( $(date +%s) - mtime ))
     fi
-    [ "$age" -lt "$NETINFO_TTL" ] && return 0
+    # 网络 / 设备没变且缓存还新鲜：不做事
+    [ "$force_all" = "0" ] && [ "$force_dev" = "0" ] \
+        && [ "$age" -lt "$NETINFO_TTL" ] && return 0
 
     # 抢锁：mkdir 是原子的，成功者才去采集
     if ! mkdir "$NETINFO_LOCK" 2>/dev/null; then
@@ -2501,9 +2593,19 @@ netinfo_maybe_refresh() {
 
     (
         trap 'rm -rf "$NETINFO_LOCK" 2>/dev/null' EXIT INT TERM
-        net_info_collect > "$NETINFO_CACHE.tmp.$$" 2>/dev/null \
-            && mv "$NETINFO_CACHE.tmp.$$" "$NETINFO_CACHE" \
-            || rm -f "$NETINFO_CACHE.tmp.$$"
+        # 换网络时连 Mac 侧（300 秒 TTL）一起重采；只是设备插拔则保留 Mac 缓存，
+        # 避免每次插拔手机都白跑一次 system_profiler。
+        if [ "$force_all" = "1" ]; then
+            NETINFO_FORCE=1 net_info_collect > "$NETINFO_CACHE.tmp.$$" 2>/dev/null \
+                && mv "$NETINFO_CACHE.tmp.$$" "$NETINFO_CACHE" \
+                && net_env_mark "$sig" \
+                || rm -f "$NETINFO_CACHE.tmp.$$"
+        else
+            net_info_collect > "$NETINFO_CACHE.tmp.$$" 2>/dev/null \
+                && mv "$NETINFO_CACHE.tmp.$$" "$NETINFO_CACHE" \
+                && net_env_mark "$sig" \
+                || rm -f "$NETINFO_CACHE.tmp.$$"
+        fi
     ) >/dev/null 2>&1 &
     return 0
 }
@@ -2691,8 +2793,14 @@ cmd_diag() {
 
     echo "EVENT_SEQ=$(wc -l < "$STATE_DIR/events.log" 2>/dev/null | tr -d ' ' || echo 0)"
 
-    # ---- 链路质量指标（读缓存，不实时采样；缓存过期则后台刷新）----
-    netinfo_maybe_refresh
+    # ---- 链路质量指标（读缓存，不实时采样；缓存过期 / 网络变化则后台刷新）----
+    # 把当前设备集合传给刷新逻辑：插拔、换 IP、重连都会让设备侧缓存立即失效。
+    local all_serials
+    # 只比较在线设备：离线设备不会被 net_info_collect 采集，若把它们算进集合，
+    # 每次 diag 都会误判“设备变了”而反复触发采集。
+    all_serials=$(printf '%s' "$all" | tr ',' '\n' \
+        | awk -F'|' '$2=="device"{print $1}' | tr '\n' ',')
+    netinfo_maybe_refresh "$all_serials" 1
     [ -f "$NETINFO_CACHE" ] && cat "$NETINFO_CACHE"
 
     echo "DIAG_LEVEL=$level"
@@ -2873,20 +2981,42 @@ cmd_netinfo() {
 }
 
 cmd_netinfo_refresh() {
+    local before_mtime=0 after_mtime=0 now
+    [ -f "$NETINFO_CACHE" ] && before_mtime=$(stat -f %m "$NETINFO_CACHE" 2>/dev/null || echo 0)
     if ! netinfo_wait_lock; then
         is_kv && echo "REFRESHED=0"
         return 1
+    fi
+    # 等待锁期间后台采集可能已经完成：直接复用刚写入的缓存，
+    # 不再重复跑一次 dumpsys + system_profiler（否则用户要等双倍时间）。
+    if [ -f "$NETINFO_CACHE" ]; then
+        after_mtime=$(stat -f %m "$NETINFO_CACHE" 2>/dev/null || echo 0)
+        now=$(date +%s)
+        if [ "$after_mtime" -gt "$before_mtime" ] \
+            && [ $((now - after_mtime)) -le 10 ]; then
+            if is_kv; then
+                echo "REFRESHED=1"
+                cat "$NETINFO_CACHE"
+            else
+                echo "✓ 链路质量已刷新（复用后台刚完成的数据）"
+                cat "$NETINFO_CACHE"
+            fi
+            return 0
+        fi
     fi
     if ! mkdir "$NETINFO_LOCK" 2>/dev/null; then
         is_kv && echo "REFRESHED=0"
         return 1
     fi
-    local rc=0
+    local rc=0 sig
     trap 'rm -rf "$NETINFO_LOCK" 2>/dev/null' EXIT INT TERM
     # 用户显式点的刷新：连 Mac 侧（Wi-Fi 质量 / 信道拥塞，300 秒 TTL）一起重采。
     # 只有这种全量刷新才强制；守护的定时刷新仍然尊重 TTL，不白烧 system_profiler。
+    sig=$(net_env_signature)
+    [ -n "$sig" ] || sig="unknown"
     NETINFO_FORCE=1 net_info_collect > "$NETINFO_CACHE.tmp.$$" 2>/dev/null \
         && mv "$NETINFO_CACHE.tmp.$$" "$NETINFO_CACHE" \
+        && net_env_mark "$sig" \
         || { rm -f "$NETINFO_CACHE.tmp.$$"; rc=1; }
     rm -rf "$NETINFO_LOCK" 2>/dev/null
     trap - EXIT INT TERM
