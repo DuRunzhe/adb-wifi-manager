@@ -2479,13 +2479,28 @@ net_mac_link_collect() {
         # Mac 侧 SSID：用于判断手机是否接在同一个 Wi-Fi / 同一个 AP 下。
         # 取 "Current Network Information:" 之后那行的 SSID（形如 "            PiLink:"）。
         # 注意 macOS 不提供 Mac 侧 BSSID（隐私限制），只能靠 SSID + 信道间接判断。
+        mac_ch=$(printf '%s' "$sp" | sed -n 's/.*Channel: \([0-9]*\).*/\1/p' | head -1)
+        mac_rate=$(printf '%s' "$sp" | sed -n 's/.*Transmit Rate: \([0-9]*\).*/\1/p' | head -1)
+        mac_rssi=$(printf '%s' "$sp" | sed -n 's/.*Signal \/ Noise: \(-\{0,1\}[0-9]*\) dBm.*/\1/p' | head -1)
         mac_ssid=$(printf '%s' "$sp" | sed -n 's/^ *\([^ ]*\):$/\1/p' | head -1)
         # macOS 15 起 system_profiler 把 SSID 打了码，输出 "<redacted>"。
         # 它不是真名字：写进缓存会让「同 AP」判定永远误判成"不同网络"。
         [ "$mac_ssid" = "<redacted>" ] && mac_ssid=""
-        mac_ch=$(printf '%s' "$sp" | sed -n 's/.*Channel: \([0-9]*\).*/\1/p' | head -1)
-        mac_rate=$(printf '%s' "$sp" | sed -n 's/.*Transmit Rate: \([0-9]*\).*/\1/p' | head -1)
-        mac_rssi=$(printf '%s' "$sp" | sed -n 's/.*Signal \/ Noise: \(-\{0,1\}[0-9]*\).*/\1/p' | head -1)
+        # 降级策略：系统脱敏（未授予定位权限）时，用「信道 + 信号档位」生成一个
+        # 稳定的链路指纹。它不等于 SSID，但换 WiFi / 换 AP 导致信道或信号量级
+        # 变化时指纹会变，用户仍能看出连接环境变了。
+        mac_ssid_redacted=0
+        if [ -z "$mac_ssid" ]; then
+            mac_ssid_redacted=1
+            _sig_bucket=""
+            if [ -n "$mac_rssi" ]; then
+                # 每 10 dBm 一档，避免信号自然抖动导致指纹频繁跳变
+                _sig_bucket=$(( (${mac_rssi%%.*} + 100) / 10 ))
+            fi
+            if [ -n "$mac_ch" ] || [ -n "$_sig_bucket" ]; then
+                mac_ssid="ch${mac_ch:-?}-s${_sig_bucket:-?}"
+            fi
+        fi
         mac_security=$(printf '%s' "$sp" | sed -n 's/.*Security: *\(.*\)$/\1/p' | head -1)
         # 网络环境：网关 / DNS / 子网掩码。都是轻量命令，但只在 Mac 缓存过期时跑。
         route_out=$(route -n get default 2>/dev/null)
@@ -2504,6 +2519,7 @@ net_mac_link_collect() {
             {
                 # 恒输出该字段（可能为空）：TTL 校验靠 grep 这个 KEY 判断旧缓存是否缺字段
                 echo "NET_MAC_SSID=$mac_ssid"
+                echo "NET_MAC_SSID_REDACTED=$mac_ssid_redacted"
                 echo "NET_MAC_CHANNEL=$mac_ch"
                 echo "NET_MAC_RATE=$mac_rate"
                 echo "NET_MAC_RSSI=$mac_rssi"

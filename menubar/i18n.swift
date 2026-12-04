@@ -513,6 +513,17 @@ final class L {
         "devconn.tcpip.off": "无线调试 自动开启已关闭",
         "devconn.usb": "USB %@",
         "devconn.usb.none": "USB 未连接",
+        "macwifi.ssid.tip": "当前连接的 Wi-Fi 名称（已授予定位服务权限后读取）。",
+        "macwifi.fingerprint": "Wi-Fi %@（指纹）",
+        "macwifi.fingerprint.tip": "macOS 把 Wi-Fi 名称当作位置信息，未授予定位权限时系统不提供真名。\n\n这里用「信道 + 信号档位」生成一个指纹：不等于 SSID，但换 WiFi 或换 AP 导致信道/信号量级变化时它会变，可以借此看出连接环境变了。\n\n想要真实名称：设置 → 允许读取 Wi-Fi 名称。",
+        "settings.location.ask": "允许读取 Wi-Fi 名称 …",
+        "settings.location.ask.tip": "macOS 仅在授予定位服务权限后才提供 Wi-Fi 名称（SSID）。\n\n点击后系统会弹出授权请求。拒绝也不影响其他功能，只是继续显示信道指纹。",
+        "settings.location.on": "已允许读取 Wi-Fi 名称",
+        "settings.location.on.tip": "已获得定位服务授权，可读取真实 SSID。\n\n点击可前往系统设置管理。",
+        "settings.location.denied": "定位权限被拒绝（点此去设置）",
+        "settings.location.denied.tip": "系统此前拒绝了定位授权，不会再自动弹窗。\n\n点击打开「系统设置 → 隐私与安全性 → 定位服务」，勾选本应用即可。",
+        "settings.location.granted": "已获得定位权限",
+        "settings.location.granted.tip": "现在可以读取 Wi-Fi 名称了。",
     ]
 
     private static let zhHant: [String: String] = [
@@ -952,6 +963,17 @@ final class L {
         "devconn.tcpip.off": "無線偵錯 自動開啟已關閉",
         "devconn.usb": "USB %@",
         "devconn.usb.none": "USB 未連線",
+        "macwifi.ssid.tip": "目前連線的 Wi-Fi 名稱（已授予定位服務權限後讀取）。",
+        "macwifi.fingerprint": "Wi-Fi %@（指紋）",
+        "macwifi.fingerprint.tip": "macOS 把 Wi-Fi 名稱當作位置資訊，未授予定位權限時系統不提供真名。\n\n這裡用「頻道 + 訊號檔位」產生指紋：不等於 SSID，但換 Wi-Fi 或換 AP 時它會變。\n\n想要真實名稱：設定 → 允許讀取 Wi-Fi 名稱。",
+        "settings.location.ask": "允許讀取 Wi-Fi 名稱 …",
+        "settings.location.ask.tip": "macOS 僅在授予定位服務權限後才提供 Wi-Fi 名稱（SSID）。\n\n拒絕不影響其他功能，只是繼續顯示頻道指紋。",
+        "settings.location.on": "已允許讀取 Wi-Fi 名稱",
+        "settings.location.on.tip": "已獲得定位服務授權，可讀取真實 SSID。",
+        "settings.location.denied": "定位權限被拒絕（點此去設定）",
+        "settings.location.denied.tip": "系統先前拒絕了定位授權，不會再自動彈窗。\n\n點擊開啟「系統設定 → 隱私權與安全性 → 定位服務」。",
+        "settings.location.granted": "已獲得定位權限",
+        "settings.location.granted.tip": "現在可以讀取 Wi-Fi 名稱了。",
     ]
 
     private static let en: [String: String] = [
@@ -1393,5 +1415,16 @@ final class L {
         "devconn.tcpip.off": "Wireless debugging auto-on is off",
         "devconn.usb": "USB %@",
         "devconn.usb.none": "USB not connected",
+        "macwifi.ssid.tip": "The Wi-Fi network you are connected to (available once location access is granted).",
+        "macwifi.fingerprint": "Wi-Fi %@ (fingerprint)",
+        "macwifi.fingerprint.tip": "macOS treats Wi-Fi names as location data and withholds the real SSID without location permission.\n\nThis is a fingerprint built from channel + signal bucket: not the SSID, but it changes when you switch Wi-Fi or AP, so you can still tell the environment changed.\n\nFor the real name: Settings → Allow reading Wi-Fi name.",
+        "settings.location.ask": "Allow reading Wi-Fi name …",
+        "settings.location.ask.tip": "macOS only reveals the SSID when location services are granted.\n\nDeclining is harmless — a channel fingerprint is shown instead.",
+        "settings.location.on": "Wi-Fi name access granted",
+        "settings.location.on.tip": "Location access granted — the real SSID can be read.",
+        "settings.location.denied": "Location denied (open Settings)",
+        "settings.location.denied.tip": "Location access was previously denied, so macOS will not prompt again.\n\nClick to open System Settings → Privacy & Security → Location Services.",
+        "settings.location.granted": "Location access granted",
+        "settings.location.granted.tip": "The Wi-Fi name can now be read.",
     ]
 }

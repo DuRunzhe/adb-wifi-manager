@@ -6,6 +6,8 @@
 // 编译: ./build.sh
 
 import Cocoa
+import CoreWLAN
+import CoreLocation
 
 // MARK: - 配置
 
@@ -252,6 +254,8 @@ struct Status {
     var mdnsEmptyTurns = ""
     /// Mac 侧当前 Wi-Fi 的 SSID（用于判断手机与电脑是否在同一 AP 下）
     var macSSID = ""
+    /// Mac SSID 是否为降级指纹（未授权定位时的替代显示）
+    var macSSIDRedacted = ""
     /// Mac 侧网络环境：默认接口 / 网关 / DNS / 子网掩码 / Wi-Fi 安全类型
     var macIface = "", macGateway = "", macDNS = "", macSubnet = "", macSecurity = ""
     /// 信道拥塞：同信道 AP 数 / 竞争等级 / 最强干扰 / 建议信道
@@ -362,6 +366,7 @@ func loadStatus() -> Status {
     s.mdnsState = kv["MDNS_STATE"] ?? ""
     s.mdnsEmptyTurns = kv["MDNS_EMPTY_TURNS"] ?? ""
     s.macSSID = kv["NET_MAC_SSID"] ?? ""
+    s.macSSIDRedacted = kv["NET_MAC_SSID_REDACTED"] ?? ""
     s.macIface = kv["NET_MAC_IFACE"] ?? ""
     s.macGateway = kv["NET_MAC_GATEWAY"] ?? ""
     s.macDNS = kv["NET_MAC_DNS"] ?? ""
@@ -725,6 +730,71 @@ final class ProgressButton: NSButton {
 
 // MARK: - App
 
+/// 定位服务授权与 SSID 读取。
+///
+/// macOS 把 Wi-Fi 的 SSID/BSSID 归类为位置信息：没有「定位服务」授权时，
+/// CoreWLAN 的 `ssid()` / `bssid()` 一律返回 nil，system_profiler 也会输出
+/// `<redacted>`。授权后同一个调用就能拿到真名。
+///
+/// 不主动弹窗打扰：用户只有在设置里点「允许读取 Wi-Fi 名称」时才发起请求。
+final class LocationAuth: NSObject, CLLocationManagerDelegate {
+    static let shared = LocationAuth()
+
+    private let manager = CLLocationManager()
+    /// 授权状态变化时通知外部刷新（菜单里的 SSID 要立刻更新）
+    var onChange: (() -> Void)?
+
+    override private init() {
+        super.init()
+        manager.delegate = self
+    }
+
+    var isAuthorized: Bool {
+        switch manager.authorizationStatus {
+        case .authorized, .authorizedAlways: return true
+        case .notDetermined, .restricted, .denied: return false
+        @unknown default: return false
+        }
+    }
+
+    /// 被用户明确拒绝：系统不会再弹窗，只能去系统设置改
+    var isDenied: Bool {
+        switch manager.authorizationStatus {
+        case .denied, .restricted: return true
+        case .notDetermined, .authorized, .authorizedAlways: return false
+        @unknown default: return false
+        }
+    }
+
+    /// 发起授权请求；已拒绝时返回 false（不会再弹窗）
+    @discardableResult
+    func request() -> Bool {
+        if isAuthorized { return true }
+        if isDenied { return false }
+        manager.requestWhenInUseAuthorization()
+        return true
+    }
+
+    func openSystemSettings() {
+        if let url = URL(string:
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        onChange?()
+    }
+
+    /// 读取当前 SSID 与 BSSID；未授权时都为空串
+    func currentSSID() -> (ssid: String, bssid: String) {
+        guard isAuthorized, let iface = CWWiFiClient.shared().interface() else {
+            return ("", "")
+        }
+        return (iface.ssid() ?? "", iface.bssid() ?? "")
+    }
+}
+
 class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var statusItem: NSStatusItem!
     var timer: Timer?
@@ -1050,6 +1120,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func macWifiLines(_ s: Status) -> [(String, String?)] {
         var out: [(String, String?)] = []
         guard !s.macPHY.isEmpty || !s.macChannel.isEmpty else { return out }
+
+        // ⓪ Wi-Fi 名称：授权定位后是真 SSID，未授权时是降级指纹（ch6-s5 之类）
+        if !s.macSSID.isEmpty {
+            if s.macSSIDRedacted == "1" {
+                out.append((L.t("macwifi.fingerprint", s.macSSID),
+                            L.t("macwifi.fingerprint.tip")))
+            } else {
+                out.append((s.macSSID, L.t("macwifi.ssid.tip")))
+            }
+        }
 
         // ① 链路基本参数：制式 · 信道 · 带宽
         var head: [String] = []
@@ -1543,6 +1623,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         languageItem.submenu = languageMenu
         settingsMenu.addItem(languageItem)
+
+        // 定位服务：macOS 把 Wi-Fi 的 SSID/BSSID 当作位置信息，
+        // 没有定位授权时 CoreWLAN 的 ssid()/bssid() 一律返回 nil。
+        settingsMenu.addItem(.separator())
+        settingsMenu.addItem(locationAuthItem())
         settings.submenu = settingsMenu
         menu.addItem(settings)
 
@@ -1758,6 +1843,52 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// 切换界面语言：立即重建菜单与关于窗口
+    /// 设置里的「读取 Wi-Fi 名称」入口。
+    /// 三种状态各自对应不同动作，避免用户点了没反应的困惑。
+    func locationAuthItem() -> NSMenuItem {
+        let item = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        item.image = NSImage(systemSymbolName: "location.circle",
+                             accessibilityDescription: nil)
+        if LocationAuth.shared.isAuthorized {
+            item.title = L.t("settings.location.on")
+            item.toolTip = L.t("settings.location.on.tip")
+            item.action = #selector(openLocationSettings)
+        } else if LocationAuth.shared.isDenied {
+            item.title = L.t("settings.location.denied")
+            item.toolTip = L.t("settings.location.denied.tip")
+            item.action = #selector(openLocationSettings)
+        } else {
+            item.title = L.t("settings.location.ask")
+            item.toolTip = L.t("settings.location.ask.tip")
+            item.action = #selector(requestLocationAuth)
+        }
+        item.target = self
+        return item
+    }
+
+    @objc func requestLocationAuth() {
+        LocationAuth.shared.onChange = { [weak self] in
+            guard let self else { return }
+            if LocationAuth.shared.isAuthorized {
+                self.flash(title: L.t("settings.location.granted"),
+                           text: L.t("settings.location.granted.tip"))
+            }
+            // 授权后重新采集一次，让 SSID 立刻出现在「本机 Wi-Fi」里
+            let tmp = NSMenuItem()
+            tmp.representedObject = ""
+            self.refreshLinkQuality(tmp)
+            self.refresh()
+        }
+        if !LocationAuth.shared.request() {
+            // 已拒绝过，系统不会再弹窗，只能引导去系统设置
+            openLocationSettings()
+        }
+    }
+
+    @objc func openLocationSettings() {
+        LocationAuth.shared.openSystemSettings()
+    }
+
     @objc func selectLanguage(_ sender: NSMenuItem) {
         guard let lang = sender.representedObject as? AppLanguage else { return }
         L.setLanguage(lang)
