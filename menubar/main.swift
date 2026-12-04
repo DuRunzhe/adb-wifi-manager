@@ -1045,109 +1045,125 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// 纯 Wi-Fi 质量区（Mac ↔ AP），与下方 adb 链路质量刻意分开
-    func wifiQualityLines(_ s: Status) -> [(String, String?)] {
+    /// 「本机 Wi-Fi」区：只描述这台 Mac 与其所连 AP 之间的关系。
+    /// 刻意不掺入任何设备/adb 信息，避免和「设备连接」区互相污染。
+    func macWifiLines(_ s: Status) -> [(String, String?)] {
         var out: [(String, String?)] = []
-        guard !s.macPHY.isEmpty || !s.wifiRTT.isEmpty
-                || !s.macChannel.isEmpty || !s.macBand.isEmpty
-                || !s.macRate.isEmpty || !s.macRSSI.isEmpty else { return out }
+        guard !s.macPHY.isEmpty || !s.macChannel.isEmpty else { return out }
 
-        // ﹣ 无线链路本身：SSID / 频段 / 带宽 / PHY 制式
-        // 这些是「为什么快 / 为什么慢」的物理前提。
-        // 信道统一放到下面「电脑无线」行，和 TUI 的字段划分保持一致。
-        let band = bandText(s.macBand)
-        var physical: [String] = []
-        // AP 名字（Mac 侧 SSID）：macOS 14+ 需定位权限才读得到，读不到就不占位
-        if !s.macSSID.isEmpty { physical.append(s.macSSID) }
-        if !s.macPHY.isEmpty { physical.append(s.macPHY) }
-        if !band.isEmpty { physical.append(L.t("wifi.link.bandFull", band)) }
-        if !s.macBW.isEmpty { physical.append(L.t("wifi.link.bw", s.macBW)) }
-        if !physical.isEmpty {
-            out.append((L.t("wifi.link.line", physical.joined(separator: " · ")),
-                        L.t("wifi.link.tip",
-                            s.macPHY.isEmpty ? "-" : s.macPHY,
-                            band.isEmpty ? "-" : band,
-                            s.macChannel.isEmpty ? "-" : s.macChannel,
-                            s.macBW.isEmpty ? "-" : s.macBW)))
+        // ① 链路基本参数：制式 · 信道 · 带宽
+        var head: [String] = []
+        if !s.macPHY.isEmpty { head.append(wifiGenName(s.macPHY)) }
+        if !s.macChannel.isEmpty {
+            let band = bandText(s.macBand)
+            head.append(L.t("macwifi.chan", s.macChannel, band))
+        }
+        if !s.macBW.isEmpty { head.append(L.t("macwifi.bw", s.macBW)) }
+        if !head.isEmpty {
+            out.append((head.joined(separator: " · "),
+                        L.t("macwifi.head.tip", s.macMCS.isEmpty ? "-" : s.macMCS)))
         }
 
-        // ⓪ 可用带宽：理论峰值 / 实际可用
-        // 「当前协商」不在这里重复——它已经在下面的「电脑无线」行给出（Mbps + MB/s）。
+        // ② 信号与信噪比（SNR 比单看强度更能说明链路质量）
+        if let snr = Double(s.macSNR) {
+            let lv = snrLevel(snr)
+            // 「信号」二字是纯文本前缀，不需要走 i18n（中英一致）
+            var text = "信号 " + meter(filled: lv.step, total: 5)
+            if let rssi = Double(s.macRSSI) {
+                text += " " + L.t("macwifi.rssi", String(format: "%.0f", rssi))
+            }
+            text += " · " + L.t("macwifi.snr", String(format: "%.0f", snr), lv.label)
+            out.append((text, L.t("macwifi.signal.tip", s.macNoise.isEmpty ? "-" : s.macNoise)))
+        }
+
+        // ③ 带宽三口径：理论 / 协商 / 可用
         if let theo = Double(s.macTheo), theo > 0 {
-            let usableMB = (Double(s.wifiRateUsable) ?? 0) / 8
+            let now = Double(s.wifiRateNow) ?? 0
+            let usable = Double(s.wifiRateUsable) ?? 0
             let ratio = Int(s.wifiRateRatio) ?? 0
-            // 协商速率 / 理论峰值 的比重，反映链路降级程度
             let lv: (step: Int, label: String)
             if ratio >= 80 { lv = (3, L.t("rate.ratio.good")) }
             else if ratio >= 50 { lv = (2, L.t("rate.ratio.ok")) }
             else { lv = (1, L.t("rate.ratio.bad")) }
-            out.append((L.t("wifi.bw.line", meter(filled: lv.step, total: 3),
+            out.append((L.t("macwifi.bandwidth", meter(filled: lv.step, total: 3),
                             String(format: "%.0f", theo / 8),
-                            String(format: "%.0f", usableMB),
+                            String(format: "%.1f", now / 8),
+                            String(format: "%.1f", usable / 8),
                             String(format: "%d", ratio)),
                         L.t("wifi.bw.tip", s.macPHY, s.macBW, s.macMCS)))
         }
 
-        // ① 链路能力：协商速率即当前 PHY 实际可用带宽，MCS 反映信道条件
-        if !s.macNoise.isEmpty || !s.macPHY.isEmpty {
-            if let snr = Double(s.macSNR), let sig = Double(s.macRSSI) {
-                let lv = snrLevel(snr)
-                out.append((L.t("wifi.snr.line", meter(filled: lv.step, total: 5), lv.label,
-                                String(format: "%.0f", snr), L.t("snr.scale")),
-                            L.t("wifi.snr.tip", String(format: "%.0f", sig), s.macNoise)))
-            } else if let snr = Double(s.macSNR) {
-                let lv = snrLevel(snr)
-                out.append((L.t("wifi.snr.line.bare", meter(filled: lv.step, total: 5), lv.label,
-                                String(format: "%.0f", snr), L.t("snr.scale")),
-                            L.t("wifi.snr.tip.bare", s.macNoise)))
-            }
-        }
-
-        // ② 实测延迟与抖动：到网关这一段就是纯 Wi-Fi
+        // ④ 实测延迟 / 抖动 / 丢包（到网关，纯 Wi-Fi 段）
         if let rtt = Double(s.wifiRTT) {
             let lv = wifiRTTLevel(rtt)
-            var line = L.t("wifi.rtt.line", meter(filled: lv.step, total: 3), lv.label,
-                           String(format: "%.1f", rtt), L.t("wifi.rtt.scale"))
-            if let j = Double(s.wifiJitter), let mn = Double(s.wifiRTTMin),
-               let mx = Double(s.wifiRTTMax) {
-                let jl = jitterLevel(j)
-                line = L.t("wifi.rtt.line.full", String(format: "%.1f", rtt),
-                           meter(filled: lv.step, total: 3), lv.label,
-                           String(format: "%.1f", mn), String(format: "%.1f", mx),
-                           String(format: "%.1f", j), jl.label)
-            }
-            out.append((line, L.t("wifi.rtt.tip", s.wifiLoss.isEmpty ? "-" : s.wifiLoss)))
-        } else if !s.wifiLoss.isEmpty {
-            // 网关全丢包（路由器禁 ICMP / AP 隔离）时以前整行消失，看起来像「数据没采到」。
-            // 必须明说「没有回应」而不是什么也不显示。
-            out.append((L.t("wifi.rtt.lost", s.wifiLoss), L.t("wifi.rtt.lost.tip")))
+            var text = L.t("macwifi.latency", meter(filled: lv.step, total: 3),
+                           String(format: "%.1f", rtt))
+            if let j = Double(s.wifiJitter) { text += " · " + jitterText(j) }
+            if !s.wifiLoss.isEmpty { text += " · " + L.t("macwifi.loss", s.wifiLoss) }
+            out.append((text, L.t("macwifi.latency.tip", s.wifiRTTMin.isEmpty ? "-" : s.wifiRTTMin,
+                                  s.wifiRTTMax.isEmpty ? "-" : s.wifiRTTMax)))
         }
 
-        // ③ 电脑这一端的协商速率 / 信号 / 信道
-        // 电量属于供电状态，已放到上方「连接环境」区，不混在网络质量里。
-        // 每个值都自带单位，避免出现「信号 -52」这种不知道是什么的纯数字。
-        var macParts: [String] = []
-        if !s.macRate.isEmpty {
-            if let mbps = Double(s.macRate) {
-                macParts.append(L.t("wifi.mac.negotiated", s.macRate,
-                                    linkRateText(mbps)))
-            } else {
-                macParts.append(L.t("wifi.mac.negotiatedRaw", s.macRate))
+        // ⑤ 信道拥挤度
+        if let aps = Int(s.channelAPS) {
+            let crowd: String
+            switch s.channelCrowd {
+            case "high":   crowd = L.t("chan.crowd.high")
+            case "medium": crowd = L.t("chan.crowd.medium")
+            default:       crowd = L.t("chan.crowd.low")
             }
+            let best = s.channelBest.split(separator: "|").first.map(String.init) ?? ""
+            let strongest = s.channelStrongest.split(separator: "|").last.map(String.init) ?? ""
+            let tip = strongest.isEmpty ? L.t("chan.tip.bare", best)
+                                        : L.t("chan.tip", strongest, best)
+            out.append((L.t("macwifi.crowd", String(aps), crowd), tip))
         }
-        if !s.macRSSI.isEmpty {
-            macParts.append(L.t("wifi.mac.signal", s.macRSSI))
+
+        // ⑥ 内网参数：子网 / 网关 / DNS
+        var net: [String] = []
+        if !s.macSubnet.isEmpty {
+            net.append(L.t("macwifi.subnet", subnetPrefix(s.macIP, s.macSubnet),
+                           subnetCIDR(s.macSubnet)))
         }
-        if !s.macChannel.isEmpty {
-            macParts.append(s.macFreq.isEmpty
-                ? L.t("wifi.link.channel", s.macChannel)
-                : L.t("wifi.link.channelFreq", s.macChannel, s.macFreq))
-        }
-        if !macParts.isEmpty {
-            out.append((L.t("wifi.mac.line", macParts.joined(separator: " · ")),
-                        L.t("wifi.mac.tip")))
+        if !s.macGateway.isEmpty { net.append(L.t("macwifi.gateway", s.macGateway)) }
+        if !net.isEmpty { out.append((net.joined(separator: " · "), nil)) }
+        if !s.macDNS.isEmpty {
+            out.append((L.t("macwifi.dns", s.macDNS), nil))
         }
         return out
     }
+
+    /// 802.11 制式转用户熟悉的代数名：n→Wi-Fi 4、ac→Wi-Fi 5、ax→Wi-Fi 6、be→Wi-Fi 7
+    func wifiGenName(_ phy: String) -> String {
+        let p = phy.lowercased()
+        if p.contains("802.11be") { return "Wi-Fi 7" }
+        if p.contains("802.11ax") { return "Wi-Fi 6" }
+        if p.contains("802.11ac") { return "Wi-Fi 5" }
+        if p.contains("802.11n")  { return "Wi-Fi 4" }
+        return phy
+    }
+
+    /// 掩码转 CIDR 位数：255.255.255.192 → 26
+    func subnetCIDR(_ mask: String) -> String {
+        let parts = mask.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4 else { return mask }
+        return String(parts.reduce(0) { $0 + $1.nonzeroBitCount })
+    }
+
+    /// 由 IP + 掩码算出网络地址：192.168.56.79 & 255.255.255.192 → 192.168.56.64
+    func subnetPrefix(_ ip: String, _ mask: String) -> String {
+        let a = ip.split(separator: ".").compactMap { UInt8($0) }
+        let m = mask.split(separator: ".").compactMap { UInt8($0) }
+        guard a.count == 4, m.count == 4 else { return ip }
+        return zip(a, m).map { String($0 & $1) }.joined(separator: ".")
+    }
+
+    /// 抖动分级文案
+    func jitterText(_ ms: Double) -> String {
+        let lv = jitterLevel(ms)
+        return L.t("macwifi.jitter", String(format: "%.1f", ms), lv.label)
+    }
+
 
     /// Mac 供电状态的本地化文案（pmset 的 charging / charged / ac / discharging）
     func macPowerText(_ power: String) -> String {
@@ -1671,115 +1687,52 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let item = NSMenuItem(title: L.t("more.header"), action: nil, keyEquivalent: "")
         item.image = NSImage(systemSymbolName: "info.circle", accessibilityDescription: nil)
         let sub = NSMenu()
+        let pad = "  "
 
-        // ---- 环境细节（「能不能用」已经在主菜单状态区说过了，这里只放排查用的细节）----
-        var env: [String] = []
+        // ══════════ 一、本机 Wi-Fi（只看这台 Mac 与 AP 之间）══════════
+        sub.addItem(disabledItem(L.t("macwifi.header"), tooltip: L.t("macwifi.header.tip")))
+        let wifi = macWifiLines(s)
+        if wifi.isEmpty {
+            sub.addItem(disabledItem(pad + L.t("macwifi.none")))
+        } else {
+            for (text, tip) in wifi {
+                sub.addItem(disabledItem(pad + text, tooltip: tip))
+            }
+        }
+
+        // ══════════ 二、设备连接（只看手机与 adb，与上面无关）══════════
+        sub.addItem(.separator())
+        sub.addItem(disabledItem(L.t("devconn.header"), tooltip: L.t("devconn.header.tip")))
+        // adb 实时流量
+        if !s.rateDownHuman.isEmpty {
+            sub.addItem(disabledItem(pad + L.t("devconn.rate", s.rateDownHuman, s.rateUpHuman),
+                                     tooltip: L.t("devconn.rate.tip")))
+        }
+        if !s.rateTotalDown.isEmpty {
+            sub.addItem(disabledItem(pad + L.t("devconn.total", s.rateTotalDown, s.rateTotalUp)))
+        }
+        // 发现方式
         var how: [String] = []
         if !s.usbFound.isEmpty { how.append(L.t("env.discovery.usb")) }
         if !s.knownFound.isEmpty { how.append(L.t("env.discovery.known")) }
         if s.mdnsOK { how.append(L.t("env.discovery.mdns")) }
-        env.append(L.t("env.discovery")
-                   + (how.isEmpty ? L.t("env.discovery.none")
-                                  : how.joined(separator: L.t("env.discovery.sep"))))
+        sub.addItem(disabledItem(pad + L.t("devconn.discovery",
+                                            how.isEmpty ? L.t("env.discovery.none")
+                                                        : how.joined(separator: L.t("env.discovery.sep")))))
+        // 无线调试状态
         if s.autoTcpip && s.tcpipListen {
-            env.append(L.t("env.tcp") + L.t("env.tcp.on", s.tcpipPort))
+            sub.addItem(disabledItem(pad + L.t("devconn.tcpip.on", s.tcpipPort)))
         } else if !s.autoTcpip {
-            env.append(L.t("env.tcp") + L.t("env.tcp.autoOff"))
+            sub.addItem(disabledItem(pad + L.t("devconn.tcpip.off")))
         }
-        sub.addItem(disabledItem(L.t("env.header")))
-
-        // Wi-Fi 名称：macOS 15 起 system_profiler / ipconfig 都会打码，
-        // 有手机在线时回退到手机侧上报的同网 SSID，并标注来源。
-        var wifiName = s.macSSID
-        var wifiNameFromPhone = false
-        if wifiName.isEmpty, let d = s.devLinks.first(where: { !$0.ssid.isEmpty }) {
-            wifiName = d.ssid
-            wifiNameFromPhone = true
-        }
-        if wifiName.isEmpty {
-            sub.addItem(disabledItem("  " + L.t("env.wifiName.unknown"),
-                                     tooltip: L.t("env.wifiName.unknown.tip")))
+        // USB
+        if !s.usbFound.isEmpty {
+            sub.addItem(disabledItem(pad + L.t("devconn.usb", s.usbFound)))
         } else {
-            var text = L.t("env.wifiName", wifiName)
-            if wifiNameFromPhone { text += L.t("env.wifiName.fromPhone") }
-            sub.addItem(disabledItem("  " + text,
-                                     tooltip: wifiNameFromPhone
-                                         ? L.t("env.wifiName.fromPhone.tip") : nil))
-        }
-        var netParts: [String] = []
-        if !s.macIface.isEmpty { netParts.append(L.t("env.iface", s.macIface)) }
-        if !s.macGateway.isEmpty { netParts.append(L.t("env.gateway", s.macGateway)) }
-        if !s.macDNS.isEmpty { netParts.append(L.t("env.dns", s.macDNS)) }
-        if !netParts.isEmpty {
-            sub.addItem(disabledItem("  " + netParts.joined(separator: " · ")))
-        }
-        var linkParts: [String] = []
-        if !s.macSubnet.isEmpty { linkParts.append(L.t("env.subnet", s.macSubnet)) }
-        if !s.macSecurity.isEmpty { linkParts.append(L.t("env.security", s.macSecurity)) }
-        if !linkParts.isEmpty {
-            sub.addItem(disabledItem("  " + linkParts.joined(separator: " · ")))
+            sub.addItem(disabledItem(pad + L.t("devconn.usb.none")))
         }
 
-        for line in env { sub.addItem(disabledItem("  " + line)) }
-        if !s.macIP.isEmpty {
-            sub.addItem(disabledItem("  " + L.t("env.host") + s.macIP))
-        }
-        // 电量是供电状态，不是网络质量，放在环境区而非 Wi-Fi 质量区
-        if !s.macBattery.isEmpty {
-            sub.addItem(disabledItem("  " + L.t("net.macbattery.line", s.macBattery,
-                                                 macPowerText(s.macPower))))
-        }
-        // 传输速率：只在有设备时显示。单独起一个「adb 传输」小标题，
-        // 避免与下面 Wi-Fi 质量区的「可用带宽」混在一起（一个是实时流量，一个是链路能力）。
-        if !s.allDevices.isEmpty && !s.rateDownHuman.isEmpty {
-            sub.addItem(disabledItem(L.t("env.rate.header")))
-            sub.addItem(disabledItem("  " + L.t("env.rate.line", s.rateDownHuman,
-                                                s.rateUpHuman),
-                                     tooltip: L.t("env.rate.tip")))
-            if !s.rateTotalDown.isEmpty {
-                sub.addItem(disabledItem(L.t("env.rate.total", s.rateTotalDown,
-                                             s.rateTotalUp)))
-            }
-        }
-
-        // ---- 纯 Wi-Fi 链路质量（Mac ↔ AP，不含手机与 adb）----
-        let wifiQ = wifiQualityLines(s)
-        sub.addItem(disabledItem(L.t("wifi.quality.header"), tooltip: L.t("wifi.quality.header.tip")))
-        if !wifiQ.isEmpty {
-            for (text, tip) in wifiQ {
-                sub.addItem(disabledItem("  " + text, tooltip: tip))
-            }
-        } else {
-            // 没数据也要留一行说明，否则这一段直接消失，看起来像「刷新没生效」
-            sub.addItem(disabledItem("  " + L.t("wifi.quality.none")))
-        }
-
-        // ---- 信道拥塞（Wi-Fi 信号好但速度慢时，通常是同信道 AP 争用）----
-        // APS=0 也要显示：0 个同信道 AP 是「好消息」，藏起来反而像没采到数据
-        if !s.channelAPS.isEmpty {
-            let aps = Int(s.channelAPS) ?? 0
-            let crowdText: String
-            switch s.channelCrowd {
-            case "high":   crowdText = L.t("chan.crowd.high")
-            case "medium": crowdText = L.t("chan.crowd.medium")
-            default:       crowdText = L.t("chan.crowd.low")
-            }
-            // 信道号与频率已在上面的「电脑无线」行说过，这行只说拥挤度，不重复。
-            let line = L.t("chan.line", String(aps), crowdText)
-            // 协议里 STRONGEST / BEST 形如 "名称|-54" / "40|0"，直接塞进文案会把
-            // 竖线也显示给用户，只取需要的那一段。
-            // macOS 15+ 不再上报周边 AP 信号，此时没有「最强干扰」可列。
-            let strongest = s.channelStrongest.split(separator: "|").last.map(String.init) ?? ""
-            let best = s.channelBest.split(separator: "|").first.map(String.init) ?? s.channelBest
-            let tip = strongest.isEmpty
-                ? L.t("chan.tip.bare", best)
-                : L.t("chan.tip", strongest, best)
-            sub.addItem(disabledItem(line, tooltip: tip))
-        }
-
-        // ---- 数据时间 + 刷新入口（合并成一行，点击即重新采集）----
-        // 之前这里只有一行只读的"数据是 N 秒前的"，想刷新还得回到设备子菜单。
-        // 合成可点击的一行：前面是数据新鲜度，后面是刷新动作，所见即所得。
+        // ══════════ 三、数据（刷新入口）══════════
         sub.addItem(.separator())
         let age = netAgeText(s)
         let refreshTitle = refreshingLinkQuality
