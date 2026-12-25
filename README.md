@@ -275,6 +275,8 @@ Mac  链路 22 MB/s（-55 dBm）· 信道 40 · 电量 100%（已充满）
 | `Enter` | 查看并执行当前诊断项的解决方案 |
 | `A` | 启动 / 停止后台守护（保持开机自启） |
 | `S` | 立即重新连接 |
+| `X` | 断开连接（聚焦时只断该台；未聚焦则断开全部无线） |
+| `B` | 一键断开全部无线连接（不影响 USB） |
 | `C` | 手动输入 `IP:端口` 连接 |
 | `P` | 配对设备（Android 11+ 首次连接） |
 | `D` | 查看设备列表 |
@@ -342,6 +344,7 @@ Mac  链路 22 MB/s（-55 dBm）· 信道 40 · 电量 100%（已充满）
 | `./bin/adb-wifi.sh recover` | 主动恢复无线连接（**无需 USB**） |
 | `./bin/adb-wifi.sh recover --all` | 逐台校验 / 恢复所有已连接设备 |
 | `./bin/adb-wifi.sh disconnect --serial S` | 断开单台设备的 adb 连接（不影响手机本身）|
+| `./bin/adb-wifi.sh disconnect --all` | 一键断开全部无线连接，并暂停无线自动连接（USB 连接不受影响） |
 | `./bin/adb-wifi.sh devices` | 列出设备（序列号 / 状态 / 通道 / 型号） |
 | `./bin/adb-wifi.sh rate [秒]` | 查看当前 adb 传输速率（默认采样 1 秒） |
 
@@ -457,6 +460,7 @@ USB 已可拔线                        #         需要你动手时才出现这
       ──
       重连这台设备 / 无线调试 / 开发者选项
   全部设备（2 台） ▸ 逐台重连
+  断开全部无线连接（2 台）
 ──
   停止守护服务                                         ⌘R 单设备时为「重连」
   查看日志…                                            ⌘L
@@ -552,7 +556,7 @@ VIA=known
 | | `DEV_<n>_STATE` | `device` / `offline` / `unauthorized` |
 | | `DEV_<n>_MODEL` | 机型（空格替换为 `_` 后还原） |
 | `recover [--serial S] [--all]` | `RESULT` | `already` / `recovered` / `failed` |
-| `disconnect [--serial S]` | `RESULT` | `disconnected` / `not_connected` / `failed`（附 `SERIAL`、`ERROR`）|
+| `disconnect [--serial S] [--all]` | `RESULT` | `disconnected` / `not_connected` / `failed`（附 `SERIAL`、`ERROR`）|
 | | `ENDPOINT` | `IP:PORT`（成功时） |
 | | `VIA` | `existing` / `known` / `scan` / `usb` |
 | | `ERROR` | `no_usb` / `tcpip_failed`（仅失败时） |
@@ -562,17 +566,22 @@ VIA=known
 | | `TITLE` | 实际落到的页面：`wireless` / `dev` |
 | | `WIFI_TOGGLE` | `on` / `off` / `unknown` |
 
-**批量模式**（`--all`）下 `recover` / `open` 改为逐设备输出，不再有顶层 `RESULT`：
+**批量模式**（`--all`）下 `recover` / `open` / `disconnect` 改为逐设备输出，不再有顶层 `RESULT`：
 
 | 字段 | 取值 |
 |---|---|
 | `DEV_<n>_SERIAL` | 该台设备的序列号 / 端点 |
 | `DEV_<n>_RESULT` | 同单台的 `RESULT` 值域（`recover` 额外带 `DEV_<n>_ENDPOINT` / `_VIA`） |
+| | `disconnect` 的 `DEV_<n>_RESULT` 为 `disconnected` / `failed`，失败时附 `DEV_<n>_ERROR=still_connected` |
 | `DONE_COUNT` / `OK_COUNT` / `FAIL_COUNT` | 处理总数 / 成功数 / 失败数 |
 | `OK` | `1` / `0`（全成功才为 1） |
 
 单设备模式（不带 `--all`）语义与旧版完全一致，`--serial` 只是把"自动挑一台"
 换成"指定这台"；批量 `recover` **不做整段网段扫描**，避免多设备时引发网络风暴。
+
+`disconnect --all` 是“全部断开”的持续意图：守护会暂停无线自动连接（包括 USB→TCP
+产生的新端点、mDNS 新端口、网段扫描），不会自行连回来；执行 `recover --all` 或
+`recover --serial S` 才解除暂停（单台恢复只解除该台与其记忆端点的排除）。
 | `diag` | `DIAG_CODE` | 见下表（始终输出，不受 `ADBWIFI_FORMAT` 影响） |
 | `netinfo` | `NET_DEV_COUNT` | 设备数；每台一组 `NET_DEV_<n>_*` |
 | | `NET_DEV_<n>_SERIAL` / `_TRANSPORT` | `IP:PORT` 或 USB 序列号；`wifi` / `usb` |

@@ -41,11 +41,11 @@ ENV["PATH"] = ("/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:"
 
 # ============================== 基础工具 ==============================
 
-def run(cmd, timeout=30, shell=False):
+def run(cmd, timeout=30, shell=False, env=None):
     """执行命令，返回 (returncode, stdout+stderr)"""
     try:
         p = subprocess.run(cmd, capture_output=True, text=True,
-                           timeout=timeout, env=ENV,
+                           timeout=timeout, env=env or ENV,
                            shell=shell, errors="replace")
         return p.returncode, (p.stdout or "") + (p.stderr or "")
     except subprocess.TimeoutExpired:
@@ -56,6 +56,13 @@ def run(cmd, timeout=30, shell=False):
 
 def script(*args, timeout=40):
     return run(["/bin/bash", SCRIPT] + list(args), timeout=timeout)
+
+
+def script_kv(*args, timeout=40):
+    """脚本的 kv 输出模式（只含 ASCII 协议字段，不解析中文文案）。"""
+    env = dict(ENV)
+    env["ADBWIFI_FORMAT"] = "kv"
+    return run(["/bin/bash", SCRIPT] + list(args), timeout=timeout, env=env)
 
 
 def adb(*args, timeout=20):
@@ -1531,6 +1538,7 @@ class App:
         if st.daemon_running:
             menu.append(Menu("S", "重新连接", "", self.force_reconnect))
         menu.append(Menu("X", "断开连接", "(聚焦的单台，未聚焦则全部)", self.disconnect_devices))
+        menu.append(Menu("B", "断开全部无线", "", self.disconnect_all_wireless))
         menu.append(Menu("c", "手动连接", "", self.do_connect_dialog))
         menu.append(Menu("p", "配对设备", "", self.do_pair_dialog))
         menu.append(Menu("d", "设备列表", "", self.show_devices))
@@ -1691,8 +1699,9 @@ class App:
     def disconnect_devices(self):
         """断开 adb 连接：聚焦时只断该台，未聚焦则断开全部。
 
-        与 S（重连）对称。断开只是踢掉 adb 连接，手机本身不受影响；
-        守护仍会按记忆端点把它连回来（提示里说明）。
+        与 S（重连）对称。必须走脚本的 disconnect（它会写排除名单并校验结果），
+        不能直接 adb disconnect —— 否则守护会被 track-devices 事件唤醒后立刻重连，
+        界面却仍然报「已断开」。USB 设备的序列号也支持。
         """
         if self.busy:
             return
@@ -1704,37 +1713,79 @@ class App:
             if 0 < focus <= len(links):
                 targets = [links[focus - 1]["serial"]]
         if not targets:
-            targets = [d for d in self.state.wifi_devices]
-        if not targets:
-            self.flash("当前没有可断开的设备")
+            # 未聚焦（或聚焦已失效）→ 走 --all：一条命令断开全部无线连接
+            self.disconnect_all_wireless()
             return
         self.busy = True
         self.draw()
         ok = 0
+        failed = []
         for ep in targets:
-            if adb("disconnect", ep) is not None:
+            code, out = script_kv("disconnect", "--serial", ep, timeout=30)
+            kv = parse_kv(out)
+            if kv.get("RESULT") in ("disconnected", "not_connected"):
                 ok += 1
-        time.sleep(1)
+            else:
+                failed.append(ep)
         self.busy = False
         self.refresh_async()
         scope = "这台" if focus else "全部 %d 台" % len(targets)
-        self.flash("已断开 %s（守护仍在运行，可能自动连回）" % scope)
+        if failed:
+            self.flash("断开 %s 失败：%s" % (scope, ", ".join(failed))[:80])
+        else:
+            self.flash("已断开 %s（守护不会再自动连回）" % scope)
+
+    def disconnect_all_wireless(self):
+        """B：一键断开全部无线 adb 连接（不影响 USB）。
+
+        走脚本的 disconnect --all：它先写全部排除名单再逐台断开，
+        避免守护在连环断开的间隙把设备又连回来。
+        """
+        if self.busy:
+            return
+        self.busy = True
+        self.draw()
+        code, out = script_kv("disconnect", "--all", timeout=60)
+        kv = parse_kv(out)
+        self.busy = False
+        self.refresh_async()
+        if "DONE_COUNT" not in kv:
+            self.flash("断开全部无线连接失败")
+            return
+        done = int(kv.get("DONE_COUNT", "0") or 0)
+        ok = int(kv.get("OK_COUNT", "0") or 0)
+        fail = int(kv.get("FAIL_COUNT", "0") or 0)
+        if done == 0:
+            self.flash("当前没有已连接的无线设备")
+        elif fail:
+            self.flash("已断开 %d 台，%d 台失败（自动连接已暂停）" % (ok, fail))
+        else:
+            self.flash("已断开全部 %d 台无线连接（自动连接已暂停）" % ok)
 
     def force_reconnect(self):
         if self.busy:
             return
         self.busy = True
         self.draw()
-        eps = self.state.wifi_devices
-        for ep in eps:
-            adb("disconnect", ep)
-        time.sleep(1)
-        msgs = []
-        for ep in eps:
-            msgs.append(adb_connect(ep))
+        # 走脚本的 recover --all：它会解除「断开全部无线连接」的暂停与排除名单，
+        # 并逐台校验 / 恢复。以前这里直接 adb disconnect + connect 当前 wifi，
+        # 全部断开后 wifi_devices 为空，S 键就什么也做不了。
+        code, out = script_kv("recover", "--all", timeout=180)
+        kv = parse_kv(out)
         self.busy = False
         self.refresh_async()
-        self.flash("已重新连接" if eps else "当前无连接")
+        if "DONE_COUNT" not in kv:
+            self.flash("重新连接失败")
+            return
+        done = int(kv.get("DONE_COUNT", "0") or 0)
+        ok = int(kv.get("OK_COUNT", "0") or 0)
+        fail = int(kv.get("FAIL_COUNT", "0") or 0)
+        if done == 0:
+            self.flash("当前无可重连的设备")
+        elif fail:
+            self.flash("重连完成：成功 %d 台，失败 %d 台" % (ok, fail))
+        else:
+            self.flash("重连成功 %d 台" % ok)
 
     def do_connect_dialog(self):
         hint = "见手机：开发者选项 → 无线调试 → 显示的就是 IP:端口"
@@ -1911,6 +1962,8 @@ class App:
   0        取消聚焦，显示全部设备
   F        刷新链路质量（聚焦时只刷该台，否则全部）
   S        重连（聚焦时只重连该台，否则逐台重连）
+  X        断开连接（聚焦时只断该台，未聚焦则断开全部无线）
+  B        一键断开全部无线连接（USB 不受影响）
   W        在手机上打开「无线调试」（聚焦时只作用于该台）
   V        在手机上打开「开发者选项」（聚焦时只作用于该台）
   L        查看守护日志
@@ -2109,6 +2162,10 @@ def main_loop(stdscr):
             app.toggle_daemon()
         elif ch in (ord('s'), ord('S')):
             app.reconnect_focused_or_all()
+        elif ch in (ord('x'), ord('X')):
+            app.disconnect_devices()
+        elif ch in (ord('b'), ord('B')):
+            app.disconnect_all_wireless()
         elif ch in (ord('c'), ord('C')):
             app.do_connect_dialog()
         elif ch in (ord('p'), ord('P')):

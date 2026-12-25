@@ -293,6 +293,8 @@ Mac  link 22 MB/s (-55 dBm) · channel 40 · battery 100% (charged)
 | `↑` `↓` / `j` `k` | Move selection |
 | `Enter` / click | Trigger the highlighted action |
 | `R` | Re-diagnose immediately |
+| `X` | Disconnect (the focused device only; all wireless devices when unfocused) |
+| `B` | Disconnect all wireless connections at once (USB is unaffected) |
 | `Q` | Quit (the daemon keeps running) |
 | `?` | Help |
 
@@ -339,6 +341,7 @@ After that the endpoint is remembered and automatic reconnection takes over.
 | `./bin/adb-wifi.sh recover` | Actively restore the wireless connection (**no USB needed**) |
 | `./bin/adb-wifi.sh recover --all` | Check / restore every connected device in turn |
 | `./bin/adb-wifi.sh disconnect --serial S` | Disconnect one device (the phone itself is unaffected) |
+| `./bin/adb-wifi.sh disconnect --all` | Disconnect all wireless connections at once and pause wireless auto-connect (USB connections are unaffected) |
 | `./bin/adb-wifi.sh devices` | List devices (serial / state / transport / model) |
 | `./bin/adb-wifi.sh rate [secs]` | Show current adb transfer rate (default 1 s sample) |
 
@@ -453,6 +456,7 @@ USB cable can be unplugged           #          appears only when you should act
       ──
       Reconnect this device / Wireless debugging / Developer options
   All devices (2) ▸ Reconnect each device
+  Disconnect all wireless (2)
 ──
   Stop daemon                                          ⌘R (reconnect when single device)
   View log…                                            ⌘L
@@ -561,7 +565,7 @@ VIA=known
 | | `DEV_<n>_STATE` | `device` / `offline` / `unauthorized` |
 | | `DEV_<n>_MODEL` | Phone model (`_` turned back into spaces) |
 | `recover [--serial S] [--all]` | `RESULT` | `already` / `recovered` / `failed` |
-| `disconnect [--serial S]` | `RESULT` | `disconnected` / `not_connected` / `failed` (with `SERIAL`, `ERROR`) |
+| `disconnect [--serial S] [--all]` | `RESULT` | `disconnected` / `not_connected` / `failed` (with `SERIAL`, `ERROR`) |
 | | `ENDPOINT` | `IP:PORT` (on success) |
 | | `VIA` | `existing` / `known` / `scan` / `usb` |
 | | `ERROR` | `no_usb` / `tcpip_failed` (failures only) |
@@ -571,18 +575,24 @@ VIA=known
 | | `TITLE` | Page actually reached: `wireless` / `dev` |
 | | `WIFI_TOGGLE` | `on` / `off` / `unknown` |
 
-In **batch mode** (`--all`) `recover` / `open` emit per-device rows and no top-level `RESULT`:
+In **batch mode** (`--all`) `recover` / `open` / `disconnect` emit per-device rows and no top-level `RESULT`:
 
 | Field | Values |
 |---|---|
 | `DEV_<n>_SERIAL` | Serial / endpoint of that device |
 | `DEV_<n>_RESULT` | Same value set as the single-device `RESULT` (`recover` adds `DEV_<n>_ENDPOINT` / `_VIA`) |
+| | `disconnect` uses `disconnected` / `failed`; failures include `DEV_<n>_ERROR=still_connected` |
 | `DONE_COUNT` / `OK_COUNT` / `FAIL_COUNT` | Processed / succeeded / failed |
 | `OK` | `1` / `0` (`1` only when nothing failed) |
 
 Single-device mode (no `--all`) behaves exactly as before; `--serial` merely replaces
 "pick one automatically" with "use this one". Batch `recover` **never scans the /24 LAN**,
 so many devices cannot trigger a network storm.
+
+`disconnect --all` is a persistent "disconnect everything" intent: the daemon pauses
+wireless auto-connect (including new endpoints from USB→TCP, mDNS, and LAN scans) until
+`recover --all` or `recover --serial S` is run; single-device recovery only lifts the
+exclusions for that device and its remembered endpoint.
 | `diag` | `DIAG_CODE` | See below (always emitted, regardless of `ADBWIFI_FORMAT`) |
 | `netinfo` | `NET_DEV_COUNT` | Device count; one `NET_DEV_<n>_*` group per device |
 | | `NET_DEV_<n>_SERIAL` / `_TRANSPORT` | `IP:PORT` or USB serial; `wifi` / `usb` |

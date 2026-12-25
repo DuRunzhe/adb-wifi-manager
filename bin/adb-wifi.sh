@@ -267,6 +267,29 @@ unexclude_endpoint() {
     info "已解除手动断开标记，允许自动重连 $ep"
 }
 
+# 「断开全部无线连接」后的全局自动连接暂停开关。
+#
+# 端点排除只能挡住同一 IP:PORT；守护还能通过 USB → adb tcpip、mDNS 新端口、
+# 网段扫描等路径，用一个「新」端点把设备重新连上。用户明确点了断开全部，
+# 就应当暂停整个自动连接/自愈循环，直到显式 recover 才恢复。
+AUTO_PAUSE_FILE="$STATE_DIR/auto_connect.paused"
+
+auto_connect_paused() {
+    [ -f "$AUTO_PAUSE_FILE" ]
+}
+
+pause_auto_connect() {
+    : > "$AUTO_PAUSE_FILE" 2>/dev/null || return 0
+    info "已暂停无线自动连接（点「恢复全部」或「只重连这台」后解除）"
+}
+
+resume_auto_connect() {
+    [ -f "$AUTO_PAUSE_FILE" ] || return 0
+    rm -f "$AUTO_PAUSE_FILE" 2>/dev/null
+    info "已恢复无线自动连接"
+    return 0
+}
+
 # 统计：身份档案里有、但当前没连上的设备数
 missing_device_count() {
     local connected sn line
@@ -673,12 +696,24 @@ recover_connection() {
 # ------------------------------------------------------------- 连接 & 重连
 try_connect() {
     local ep="$1" out state
+    # 手动断开的排除标记可能是在本进程拿到候选列表之后才写下的：
+    # disconnect 会触发 track-devices 事件，守护几乎同时醒来，可能已经走到这里。
+    # 真正 adb connect 前再确认一次，避免把刚断开的设备又连回来。
+    if is_excluded "$ep"; then
+        info "跳过已被手动断开的端点 $ep"
+        return 1
+    fi
     info "尝试连接 $ep ..."
     out=$(tmo "$CONNECT_TIMEOUT" "$ADB_BIN" connect "$ep" 2>&1)
     info "  -> $out"
 
     # 注意：不使用 case 的 ;& 语法（需 bash 4+），macOS 自带的是 bash 3.2
     if echo "$out" | grep -q "already connected"; then
+        if is_excluded "$ep"; then
+            adbw disconnect "$ep" >/dev/null 2>&1
+            info "  $ep 已被手动断开，撤销本轮重连"
+            return 1
+        fi
         info "  $ep 已连接，无需重复操作"
         remember_endpoint "$ep"
         return 0
@@ -689,6 +724,13 @@ try_connect() {
         sleep 1
         state=$(adbw -s "$ep" get-state 2>/dev/null | tr -d '\r')
         if [ "$state" = "device" ]; then
+            # connect 期间用户可能刚点了「断开连接」（排除标记稍后才落盘）：
+            # 这里复查一次，命中就立即撤销本次重连。
+            if is_excluded "$ep"; then
+                adbw disconnect "$ep" >/dev/null 2>&1
+                info "  $ep 已被手动断开，撤销本轮重连"
+                return 1
+            fi
             info "  ✓ 连接成功并已就绪: $ep"
             remember_endpoint "$ep"
             notify "✅ 已连接 Android 设备" "$ep"
@@ -972,7 +1014,7 @@ main_loop() {
     trap 'info "收到停止信号，退出"; exit 0' INT TERM
     trap '_daemon_cleanup' EXIT
 
-    local last_prefix="" last_usb_listing="" prefix="" fails=0
+    local last_prefix="" last_usb_listing="" prefix="" fails=0 was_paused=0
     local ep mdns_eps usb_eps known_eps candidates connected_eps tcpip_eps
 
     info "========== adb-wifi-manager 启动 =========="
@@ -983,6 +1025,20 @@ main_loop() {
     start_device_tracker
 
     while true; do
+        # 0) 「断开全部无线连接」后的手动暂停：不做任何自动发现 / 连接 / 自愈。
+        #    否则 USB→tcpip 会生成一个排除名单里没有的新端点，把设备又连回来。
+        #    显式的 recover 会解除这个暂停。
+        if auto_connect_paused; then
+            [ "$was_paused" = "0" ] && info "无线自动连接已暂停（等待「恢复」操作）"
+            was_paused=1
+            wait_or_event "$CHECK_INTERVAL"
+            continue
+        fi
+        if [ "$was_paused" = "1" ]; then
+            info "无线自动连接已恢复"
+            was_paused=0
+        fi
+
         # 0) 链路质量缓存（RTT/链路速率/信号/电量），过期则由后台异步刷新
         netinfo_maybe_refresh
 
@@ -1103,6 +1159,9 @@ main_loop() {
             if echo "$connected_eps" | grep -q "^${ip//./\\.}:"; then
                 ok_any=1; continue
             fi
+            # 候选列表生成后用户可能刚点了「断开连接」（排除名单是后写的）：
+            # 跳过，避免 try_connect 失败后 forget_endpoint 白累计失败次数。
+            if is_excluded "$ep"; then continue; fi
             if try_connect "$ep"; then
                 ok_any=1
             else
@@ -1655,19 +1714,96 @@ recover_one() {
     return 1
 }
 
+# 断开当前所有无线连接（不碰 USB）。输出协议与批量 recover 对齐：
+#   DEV_<n>_SERIAL / DEV_<n>_RESULT / DONE_COUNT / OK_COUNT / FAIL_COUNT / OK
+cmd_disconnect_all() {
+    local is_kv_out=0 targets s ep n=0 i=0 ok=0 fail=0 r j
+    is_kv && is_kv_out=1
+    targets=$(wifi_devices)
+    n=$(printf '%s\n' "$targets" | grep -c . || true)
+
+    if [ "$n" = "0" ]; then
+        if [ "$is_kv_out" = "1" ]; then
+            echo "DONE_COUNT=0"; echo "OK_COUNT=0"; echo "FAIL_COUNT=0"; echo "OK=1"
+        else
+            echo "○ 当前没有已连接的无线设备"
+        fi
+        return 0
+    fi
+
+    is_kv || echo "正在断开全部无线连接（$n 台）..."
+
+    # 「全部断开」是持续意图：把已知端点全部列入排除名单，并暂停整个无线
+    # 自动连接（含 USB→tcpip、mDNS、新端口）。否则暂停解除时守护会立刻
+    # 从记忆端点 / USB 通道把其他设备又连回来。
+    if [ -f "$KNOWN_FILE" ]; then
+        while IFS= read -r ep; do
+            [ -z "$ep" ] && continue
+            exclude_endpoint "$ep"
+        done < "$KNOWN_FILE"
+    fi
+
+    # 先把所有端点写进排除名单，再逐台断开。
+    # 否则断开第一台就会触发 track-devices 事件：守护被立刻唤醒，
+    # 可能把还没写进排除名单的其余端点当成候选重新连回来。
+    for s in $targets; do exclude_endpoint "$s"; done
+
+    pause_auto_connect
+
+    for s in $targets; do
+        i=$((i + 1))
+        j=0
+        while [ "$j" -lt 3 ]; do
+            adbw disconnect "$s" >/dev/null 2>&1 || true
+            sleep 1
+            online_serial | grep -qxF "$s" || break
+            j=$((j + 1))
+        done
+        if online_serial | grep -qxF "$s"; then
+            r="failed"; fail=$((fail + 1))
+            unexclude_endpoint "$s" >/dev/null 2>&1
+        else
+            r="disconnected"; ok=$((ok + 1))
+        fi
+        if [ "$is_kv_out" = "1" ]; then
+            echo "DEV_${i}_SERIAL=$s"
+            echo "DEV_${i}_RESULT=$r"
+            [ "$r" = "failed" ] && echo "DEV_${i}_ERROR=still_connected"
+        else
+            if [ "$r" = "disconnected" ]; then
+                echo "  ✓ 已断开 $s"
+            else
+                echo "  ✗ 断开 $s 失败（仍显示已连接）"
+            fi
+        fi
+    done
+
+    if [ "$is_kv_out" = "1" ]; then
+        echo "DONE_COUNT=$i"; echo "OK_COUNT=$ok"; echo "FAIL_COUNT=$fail"
+        echo "OK=$([ "$fail" -eq 0 ] && echo 1 || echo 0)"
+    else
+        echo "已断开 $ok 台无线设备"
+        [ "$fail" -gt 0 ] && echo "✗ $fail 台断开失败"
+    fi
+    [ "$fail" -eq 0 ]
+}
+
 # 断开单台设备的 adb 连接（只断开，不影响手机本身，也不动其他设备）。
-# 用途：设备卡住/无响应时手动断开，之后守护会按记忆端点或扫描重新连上，
-# 也方便"我只想留一台调试"时临时踢掉其余的。
 cmd_disconnect() {
-    local target="" ep rc=0 is_kv_out=0
+    local target="" ep rc=0 is_kv_out=0 all=0
     is_kv && is_kv_out=1
     while [ $# -gt 0 ]; do
         case "$1" in
             --serial) target="${2:-}"; shift 2 ;;
             --serial=*) target="${1#--serial=}"; shift ;;
+            --all) all=1; shift ;;
             *) [ -z "$target" ] && target="$1"; shift ;;
         esac
     done
+    if [ "$all" = "1" ]; then
+        cmd_disconnect_all
+        return $?
+    fi
     if [ -z "$target" ]; then
         if [ "$is_kv_out" = "1" ]; then
             echo "RESULT=failed"; echo "ERROR=no_target"
@@ -1684,8 +1820,12 @@ cmd_disconnect() {
              [ -n "$ep" ] && target="$ep" ;;
     esac
 
-    # 断开前确认它确实连着，避免对不存在的端点做无意义操作
-    if ! wifi_devices | grep -E '^[0-9.]+:[0-9]+$' | grep -qxF "$target"; then
+    # 断开前确认它确实连着，避免对不存在的端点做无意义操作。
+    #
+    # USB 设备的序列号同样可以传给 adb disconnect（实测会把该设备从 adb 列表移走）。
+    # 以前这里只查 wifi_devices（它只输出 ip:port），于是 USB 设备上点「断开连接」
+    # 必定返回 not_connected，永远不成功。改用包含 USB 与无线的 online_serial。
+    if ! online_serial | grep -qxF "$target"; then
         if [ "$is_kv_out" = "1" ]; then
             echo "RESULT=not_connected"; echo "SERIAL=$target"
         else
@@ -1694,10 +1834,31 @@ cmd_disconnect() {
         return 0
     fi
 
-    adbw disconnect "$target" >/dev/null 2>&1 || rc=1
-    sleep 1
-    if wifi_devices | grep -E '^[0-9.]+:[0-9]+$' | grep -qxF "$target"; then
+    # 排除名单必须先于 adb disconnect 写入。
+    #
+    # adb disconnect 会让 adb track-devices 立刻推送事件，守护随即醒来；若等 sleep 1
+    # 之后才写名单，守护可能已经按记忆端点 / USB 通道把设备重新连上，于是这里判成
+    # still_connected、返回失败，而且名单永远写不进去 —— 用户看到的就是
+    # 「断开总是不成功」。先写名单再断开，这个并发窗口才能关上。
+    # 只有 ip:port 端点需要写排除名单（守护的候选过滤只认端点）。
+    # USB 序列号由 adb disconnect 直接从 adb 设备表移除，不会被候选端点重新选中。
+    local is_endpoint=0
+    case "$target" in *:*) is_endpoint=1 ;; esac
+    [ "$is_endpoint" = "1" ] && exclude_endpoint "$target"
+
+    # 断开，并在设备仍在线时重试（覆盖守护恰好在写名单前就已 in-flight 的极窄窗口）。
+    local i=0
+    while [ "$i" -lt 3 ]; do
+        adbw disconnect "$target" >/dev/null 2>&1 || rc=1
+        sleep 1
+        online_serial | grep -qxF "$target" || break
+        i=$((i + 1))
+    done
+
+    if online_serial | grep -qxF "$target"; then
         # disconnect 返回成功但仍在列表里，视为失败
+        # 失败时撤回刚才的排除标记，避免设备之后真正掉线时永远不再自动重连。
+        [ "$is_endpoint" = "1" ] && unexclude_endpoint "$target" >/dev/null 2>&1
         if [ "$is_kv_out" = "1" ]; then
             echo "RESULT=failed"; echo "SERIAL=$target"; echo "ERROR=still_connected"
         else
@@ -1706,8 +1867,6 @@ cmd_disconnect() {
         return 1
     fi
 
-    # 记入排除名单：否则守护下一轮会按记忆端点把它连回来，「断开」等于无效
-    exclude_endpoint "$target"
     if [ "$is_kv_out" = "1" ]; then
         echo "RESULT=disconnected"; echo "SERIAL=$target"
     else
@@ -1727,9 +1886,21 @@ cmd_recover() {
     # 两种写法，只按字符串匹配前者会漏掉（实测漏过）。
     if [ -n "$only" ]; then
         unexclude_endpoint "$only"
+        # `only` 也可能是 USB 序列号 / 设备身份（不是 IP:PORT）：把它在身份档案
+        # 里记录过的端点也一并解除，否则「只重连这台」会被旧的排除标记挡住。
+        if [ -f "$DEVICE_FILE" ]; then
+            while IFS='|' read -r _sn _model _ep; do
+                [ "$_sn" = "$only" ] || continue
+                [ -n "$_ep" ] && unexclude_endpoint "$_ep"
+            done < "$DEVICE_FILE"
+        fi
+        resume_auto_connect
     elif [ "$OPEN_ALL" = "1" ]; then
         # 「恢复全部」也清除名单：这是明确的用户意图
         rm -f "$EXCLUDE_FILE" 2>/dev/null
+        resume_auto_connect
+    else
+        resume_auto_connect
     fi
 
     # ---- 批量模式：对所有**已知**设备做一次「保活校验 / 重连」----
@@ -3138,6 +3309,8 @@ adb-wifi-manager —— Android 无线调试自动连接守护
                               主动恢复无线连接（无需 USB）
                               依次尝试：已有连接 → 记忆端点 → 扫描本网段
                               --serial 只恢复某台（不扫描网段）；--all 逐台校验
+  adb-wifi.sh disconnect [--serial <S>] [--all]
+                              断开单台设备（USB 序列号也可）或全部无线连接
   adb-wifi.sh devices         列出当前设备（序列号 / 状态 / 通道 / 型号）
   adb-wifi.sh netinfo-refresh [SERIAL]
                               立即刷新链路质量（忽略 60 秒缓存）

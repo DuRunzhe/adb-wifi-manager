@@ -1459,6 +1459,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             accessibilityDescription: nil)
         rec.toolTip = L.t("dev.all.recover.tip")
         menu.addItem(rec)
+
+        // 一键断开全部无线连接：只断无线端点，USB 设备不受影响。
+        let wifiCount = max(s.devEntries.filter { $0.isWifi && $0.usable }.count,
+                            s.endpoints.count)
+        if wifiCount > 0 {
+            let disc = NSMenuItem(title: "  " + L.t("dev.all.disconnect", String(wifiCount)),
+                                  action: #selector(disconnectAllWireless), keyEquivalent: "")
+            disc.target = self
+            disc.image = NSImage(systemSymbolName: "wifi.slash", accessibilityDescription: nil)
+            disc.toolTip = L.t("dev.all.disconnect.tip")
+            disc.isEnabled = !busy
+            menu.addItem(disc)
+        }
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -2213,6 +2226,60 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.handleRecoverAllResult(kv)
                 self.refresh()
             }
+        }
+    }
+
+    /// 一键断开全部无线连接（USB 设备不受影响）。
+    @objc func disconnectAllWireless() {
+        guard !busy else { return }
+        let wifiCount = max(status.devEntries.filter { $0.isWifi && $0.usable }.count,
+                            status.endpoints.count)
+        guard wifiCount > 0 else {
+            flash(title: L.t("dev.all.disconnect.none"), text: "")
+            return
+        }
+        busy = true
+        flash(title: L.t("dev.disconnect.flash"), text: "")
+        DispatchQueue.global().async {
+            let r = runScript(["disconnect", "--all"], timeout: 60, env: KV_ENV)
+            let kv = parseKV(r.out)
+            DispatchQueue.main.async {
+                self.busy = false
+                self.handleDisconnectAllResult(kv)
+                self.refresh()
+            }
+        }
+    }
+
+    /// 批量断开结果：全成功只 flash，部分失败弹窗列出失败设备。
+    func handleDisconnectAllResult(_ kv: [String: String]) {
+        let done = Int(kv["DONE_COUNT"] ?? "0") ?? 0
+        let ok = Int(kv["OK_COUNT"] ?? "0") ?? 0
+        let fail = Int(kv["FAIL_COUNT"] ?? "0") ?? 0
+        if done == 0 {
+            showTextWindow(title: L.t("dev.disconnect.failed.title"),
+                           content: L.t("dev.all.disconnect.none"))
+            return
+        }
+        var lines: [String] = []
+        for i in 1...done {
+            let serial = kv["DEV_\(i)_SERIAL"] ?? ""
+            let result = kv["DEV_\(i)_RESULT"] ?? "failed"
+            let mark = result == "disconnected" ? "✓" : "✗"
+            let text = result == "disconnected"
+                ? L.t("dev.all.disconnect.ok")
+                : L.t("dev.all.disconnect.failed")
+            lines.append("\(mark) \(deviceLabel(serial))  \(text)")
+        }
+        if fail == 0 {
+            flash(title: L.t("flash.disconnected"),
+                  text: L.t("dev.all.disconnect.done", String(ok)))
+        } else {
+            flash(title: L.t("dev.disconnect.failed.title"),
+                  text: L.t("dev.all.disconnect.body", String(ok), String(fail)))
+            showTextWindow(title: L.t("dev.all.disconnect.title"),
+                           content: L.t("dev.all.disconnect.body", String(ok), String(fail))
+                               + "\n\n" + lines.joined(separator: "\n"))
         }
     }
 
