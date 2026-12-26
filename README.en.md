@@ -656,14 +656,15 @@ Field names and value ranges are a **stable contract**: changing them requires u
 
 The **About ADB WiFi** item at the bottom of the menu shows the version (read from the
 git tag by `build.sh`, overridable via `ADBWIFI_VERSION=x.y.z`) and links to the
-project home / issues / releases.
+project home / issues / releases, plus a copyright line.
 
-There are two update entries:
+The About panel's update UI and interaction follow
+[AgentIndicator](https://github.com/DuRunzhe/AgentIndicator):
 
 | Entry | Style | Source | Notes |
 |---|---|---|---|
-| "Check for Updates" (stable) | Large default button (Return) | `releases/latest` (web/atom fallback when rate limited) | Primary entry, stable only |
-| "Pre-release channel: Alpha" | Small text link | First prerelease in `/releases` | Secondary, may be unstable |
+| Update button | 240×28 default button (Return) | stable `releases/latest`; the same button after an Alpha check | status-only; switches to "Update to x.y.z" when an update is available |
+| "Get the alpha version" | 12pt text link | first prerelease in `/releases` | click clears the stable result and checks the pre-release channel; the link label itself never changes |
 
 The stable check calls the GitHub API first (`releases/latest`) and falls back through
 web redirect → `releases.atom` → tags API so anonymous API rate limits (60 req/hour)
@@ -671,64 +672,61 @@ cannot break the check; when no Release exists it falls back to tags without a s
 Versions are compared segment by segment: for the same core version, stable > pre-release;
 pre-release suffixes are compared numerically (`alpha.10 > alpha.9`).
 
-- **Window layout**: icon · name · version (tabular digits) · one-line blurb · primary
-  button · Alpha entry · separator · external links · close. Every state (progress,
-  stage, failure/retry) lives on the primary button itself, with no extra status line;
-  details go into the tooltip
-- **Opening About auto-checks the stable channel** (throttled to once per 60 s); the
-  result is shown directly on the button, never in a popup:
-  "Up to date, click to recheck" / "Check failed, click to retry" /
-  "Download & Install vX.Y.Z"
-- **One-click auto-update**: downloads `AdbWifiBar-<version>-universal.zip`, verifies
-  the signature and notarization with `spctl`, then waits for the current process to
-  exit, replaces `~/Applications/AdbWifiBar.app`, and relaunches it
-- **Progress and stages reuse the same button**: while downloading the button reads
-  "Downloading 43%" and a progress bar is drawn along the bottom edge of the button —
-  the fill eases forward (~0.2 s) and collapses once it reaches 100%. The blue default
-  button gets a white bar; when the window loses focus the button turns grey and the
-  bar switches back to the accent colour, so it stays visible on both backgrounds. The
-  total length comes from the release metadata (`assets[].size`) first, falling back to
-  the `Content-Length` of the final hop, which curl writes to a header file via `-D`;
-  only when both are unavailable does the fill sweep back and forth and the label
-  degrade to "Downloading…". Afterwards it switches to "Unpacking & verifying…" →
-  "Installing…". No popups, no extra controls (falls back to a static bar when Reduce
-  Motion is on)
+- **Window layout** (380 pt wide, height grows with the description, 4 pt grid): 64 pt
+  icon · 15 pt bold name · version · 12 pt description · update button ·
+  12 pt Alpha link · Project Home / Report an Issue / Releases · 10 pt copyright ·
+  96×28 Close button. Only the title bar's close button is shown; miniaturize and zoom
+  are hidden
+- **Every time About opens it checks the stable channel again** (no 60-second cache).
+  While checking, the button is disabled and reads "Checking for updates…". The result
+  is only shown on the button: "Update to x.y.z" when available, a disabled "Up to date"
+  when current, and "Check for updates" again on failure so the check can be retried.
+  Results are never shown in a popup, and a check no longer installs automatically —
+  you must click the button a second time to begin the install
+- **Install runs in a separate progress window** (380×150, titled "Software Update"):
+  "Update to x.y.z" on top, a native progress bar in the middle and a stage line below.
+  Opening an install closes About. The window covers download (percentage when the total
+  is known; an indeterminate bar otherwise) → extract → verify → install →
+  "Update complete, restarting…", then replaces the app and relaunches automatically
+- **Total length** comes from the release metadata (`assets[].size`) first, falling back
+  to the `Content-Length` of the final hop that curl writes with `-D`; only when both
+  are unavailable does the bar switch to indeterminate. After download it shows
+  "Extracting update…" → "Verifying update…" → "Installing update…"
+- **Failures stay in the progress window**: the stage line becomes
+  "Update failed: <reason>", the bar stops and a Close button appears. After closing,
+  opening About again retries the check / install. Choosing About during an install
+  brings the progress window back to the front instead of starting another check
 - **Every text link is discoverable**: the Alpha entry and the Project Home / Report an
   Issue / Releases links all use `linkColor`, plus an underline on hover and a pointing
   hand cursor. Using grey for "secondary links" made them read as plain text, so that
   approach was dropped
-- **The Alpha entry** checks the pre-release channel; when one exists the primary button
-  takes over as "Download & Install Alpha vX.Y.Z" and install progress shows on the same
-  button, while the link only says "Downloading and installing…" and keeps the tag in
-  its tooltip
+- **The Alpha entry** discards the current stable result and checks the pre-release
+  channel; when a newer pre-release exists, the button above switches to
+  "Update to x.y.z" and installs through the same download / verify / install path as
+  the stable channel. The link label never changes
 
 ### Localization & accessibility
 
-- **Three aligned tables**: `zhHans` / `zhHant` / `en` with 331 entries each; key sets and
+- **Three aligned tables**: `zhHans` / `zhHant` / `en` with 390 entries each; key sets and
   `%@` placeholder counts must match exactly. `python3 scripts/check-i18n.py` verifies
   this, and the release workflow runs it on every tag, failing the build on mismatch
   (rule: AGENTS.md, "发布前强制检查")
-- **Content-sized button**: the primary button only gets a 264 lower bound, so longer
-  English strings like "Download & Install Alpha v0.0.6-alpha.3" widen it instead of
-  being clipped (`lineBreakMode = .byTruncatingTail` stays as a safety net)
-- **Colour**: semantic colours only (`secondaryLabelColor` / `linkColor` /
-  `controlAccentColor`), so dark mode is automatic; progress and failure states always
-  carry text, never colour alone
+- **Colour**: semantic colours only (`secondaryLabelColor` / `linkColor`), so dark mode
+  is automatic; progress and failure states always carry text, never colour alone
 - **VoiceOver**:
-  - the primary button is a plain `NSButton` whose title tracks the state; the custom
-    progress bar exposes `accessibilityValue` (e.g. `43%`) and posts `.valueChanged`
-    once per 10% so it does not spam the reader
+  - the update button is a plain `NSButton` whose title tracks the state
+  - the native `NSProgressIndicator` gets an accessibility label; determinate progress
+    exposes the percentage value and posts `.valueChanged` once per 10% so it does not
+    spam the reader
   - the Alpha entry renders via `attributedTitle`, which does not sync to AX, so its
     `accessibilityLabel` is set explicitly — otherwise VoiceOver would announce an empty
     button
-  - the app icon and the separator are marked as decorative (skipped in the AX order);
-    the menu bar item gets `accessibilityLabel` / `accessibilityHelp`
-  - button tooltips surface as AX help, so failure details remain audible
-- **Motion & contrast**: with Reduce Motion the bar only updates statically; with
-  Increase Contrast the track opacity goes 0.22 → 0.35 (0.30 → 0.45 for the white bar
-  on the blue button)
-- **Keyboard**: the primary button is the default button (Return), close is `Esc`, the
-  initial focus is the primary button, Tab order is primary → Alpha → links → close
+  - the app icon is marked as decorative (skipped in the AX order); the menu bar item
+    gets `accessibilityLabel` / `accessibilityHelp`
+  - the failure line's tooltip carries the complete error text, so details remain
+    audible even if the line is truncated
+- **Keyboard**: the update button is the default button (Return), Close is `Esc`, the
+  initial focus is the update button, Tab order is update → Alpha → links → close
 
 ### Releasing
 
@@ -752,7 +750,7 @@ git push origin v0.0.1      # triggers GitHub Actions
 The workflow first validates the tag against the odd/even rule (stable must not use an
 even PATCH; Alpha must not use an odd base) and fails fast otherwise. Releases with an
 `alpha.N` suffix are marked **prerelease**, so the stable check ignores them and they
-only show up under the "Alpha" channel in the About window.
+only show up after choosing "Get the alpha version" in the About window.
 
 The workflow compiles a **universal binary (arm64 + x86_64)** on a macOS runner and
 attaches:

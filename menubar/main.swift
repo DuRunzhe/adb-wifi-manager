@@ -527,207 +527,6 @@ final class LinkButton: NSButton {
     }
 }
 
-// MARK: - 更新按钮（内嵌下载进度动画）
-
-/// 更新按钮：底部内嵌一条进度条。
-/// 下载阶段按百分比填充（缓动推进），总量未知时用色块来回扫描，其余状态自动隐藏。
-/// 进度条直接画在按钮自己的 `draw(_:)` 里，不改点击区域，也不需要额外的子视图或
-/// 图层（layer 子层会被按钮内容层压住），因此始终复用同一个按钮。
-final class ProgressButton: NSButton {
-    private var visible = false
-    private var indeterminate = false
-    private var targetRatio: Double = 0
-    private var displayRatio: Double = 0
-    private var scanPhase: Double = 0.5
-    private var scanForward = true
-    private var ticker: Timer?
-
-    private let barHeight: CGFloat = 3
-    private let barInset: CGFloat = 14
-    private let barBottom: CGFloat = 1
-
-    /// 系统开启「减少动态效果」时不做缓动与扫描，只静态更新
-    private var reduceMotion: Bool {
-        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-    }
-
-    /// 系统开启「增强对比度」时把轨道底色加深，剩余部分也看得清
-    private var increaseContrast: Bool {
-        NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
-    }
-
-    /// VoiceOver 读到的值：进度百分比（进度条是自绘的，没有原生 AX 元素）
-    override func accessibilityValue() -> Any? {
-        // 不确定态没有可报的百分比，标题已经写了「下载中…」，不必重复
-        guard visible, !indeterminate else { return super.accessibilityValue() }
-        return "\(Int((displayRatio * 100).rounded()))%"
-    }
-
-    /// 按十个一档播报，避免每 1% 都打断 VoiceOver
-    private var lastAnnouncedDecile = -1
-
-    private func announceProgress() {
-        guard visible, !indeterminate else { return }
-        let decile = Int((displayRatio * 100).rounded()) / 10
-        guard decile != lastAnnouncedDecile else { return }
-        lastAnnouncedDecile = decile
-        NSAccessibility.post(element: self, notification: .valueChanged)
-    }
-
-    deinit { ticker?.invalidate() }
-
-    // MARK: 对外接口
-
-    /// 确定态进度（0...1），缓动到目标值
-    func setProgress(_ value: Double) {
-        visible = true
-        indeterminate = false
-        targetRatio = max(0, min(1, value))
-        if reduceMotion {
-            displayRatio = targetRatio
-            stopTicking()
-            needsDisplay = true
-        } else {
-            startTicking()
-        }
-    }
-
-    /// 不确定态（总量未知）：色块在轨道内来回扫描
-    func setIndeterminate() {
-        if !visible {
-            visible = true
-            displayRatio = 0
-        }
-        guard !indeterminate else { return }
-        indeterminate = true
-        scanPhase = 0.5
-        scanForward = true
-        if reduceMotion {
-            stopTicking()
-            needsDisplay = true
-        } else {
-            startTicking()
-        }
-    }
-
-    /// 退出下载阶段（校验 / 安装 / 失败 / 非安装态）
-    func hideProgress() {
-        guard visible else { return }
-        visible = false
-        indeterminate = false
-        lastAnnouncedDecile = -1
-        stopTicking()
-        needsDisplay = true
-        NSAccessibility.post(element: self, notification: .valueChanged)
-    }
-
-    // MARK: 绘制
-
-    /// 默认按钮在 key window 里才是蓝底白字，此时进度条要用白色；
-    /// 窗口失焦后按钮会退成灰底黑字，颜色必须跟着切回强调色。
-    private var onAccentBackground: Bool {
-        guard keyEquivalent == "\r", isEnabled, bezelColor == nil else { return false }
-        return window?.isKeyWindow ?? false
-    }
-
-    /// 按钮是 flipped 的，y 从顶部算，所以「底部」是 height - bottom - barHeight
-    private var barRect: NSRect {
-        NSRect(x: barInset, y: bounds.height - barBottom - barHeight,
-               width: max(0, bounds.width - barInset * 2), height: barHeight)
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        super.draw(dirtyRect)
-        guard visible else { return }
-        let rect = barRect
-        guard rect.width > 2 else { return }
-        let radius = rect.height / 2
-        let onAccent = onAccentBackground
-
-        let trackAlpha: CGFloat = onAccent ? (increaseContrast ? 0.45 : 0.30)
-                                          : (increaseContrast ? 0.35 : 0.22)
-        (onAccent ? NSColor.white.withAlphaComponent(trackAlpha)
-                  : NSColor.controlAccentColor.withAlphaComponent(trackAlpha)).setFill()
-        NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
-
-        let width = indeterminate ? rect.width * 0.3 : rect.width * CGFloat(displayRatio)
-        guard width > 0.5 else { return }
-        var bar = rect
-        bar.size.width = width
-        if indeterminate {
-            bar.origin.x = rect.minX + CGFloat(scanPhase) * (rect.width - width)
-        }
-        (onAccent ? NSColor.white : NSColor.controlAccentColor).setFill()
-        NSBezierPath(roundedRect: bar, xRadius: radius, yRadius: radius).fill()
-    }
-
-    override func layout() {
-        super.layout()
-        if visible { needsDisplay = true }
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        if visible { needsDisplay = true }
-    }
-
-    /// 跟随窗口的 key 状态重绘：按钮底色会随焦点在蓝底/灰底之间切换
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        let nc = NotificationCenter.default
-        nc.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: nil)
-        nc.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
-        guard let w = window else { return }
-        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
-            nc.addObserver(self, selector: #selector(windowKeyChanged), name: name, object: w)
-        }
-    }
-
-    @objc private func windowKeyChanged() {
-        if visible { needsDisplay = true }
-    }
-
-    // MARK: 动画
-
-    private func startTicking() {
-        guard ticker == nil else { return }
-        let t = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-            self?.tick()
-        }
-        // .common 模式：菜单/滚动时动画也不会停
-        RunLoop.main.add(t, forMode: .common)
-        ticker = t
-    }
-
-    private func stopTicking() {
-        ticker?.invalidate()
-        ticker = nil
-    }
-
-    private func tick() {
-        var dirty = false
-        if indeterminate {
-            let step = 1.0 / 60.0
-            scanPhase += scanForward ? step : -step
-            if scanPhase >= 1 { scanPhase = 1; scanForward = false }
-            if scanPhase <= 0 { scanPhase = 0; scanForward = true }
-            dirty = true
-        } else if abs(targetRatio - displayRatio) > 0.001 {
-            // 简单指数逼近：每帧走剩余距离的 30%，约 0.2s 收敛
-            displayRatio += (targetRatio - displayRatio) * 0.3
-            dirty = true
-        } else if displayRatio != targetRatio {
-            displayRatio = targetRatio
-            dirty = true
-        }
-        if dirty {
-            needsDisplay = true
-            announceProgress()
-        }
-        if !indeterminate && displayRatio == targetRatio { stopTicking() }
-    }
-}
-
 // MARK: - App
 
 /// 定位服务授权与 SSID 读取。
@@ -1909,8 +1708,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.button?.setAccessibilityLabel(L.t("app.name"))
         statusItem.button?.setAccessibilityHelp(L.t("app.tooltip"))
         let reopen = aboutWindow?.isVisible == true
+        let updateWasVisible = updateWindow?.isVisible == true
+        // 即使进度窗口刚被用户关掉也重建它，避免之后在安装中再次点「关于」时
+        // 把旧语言的窗口重新显示出来；重建后不主动显示已隐藏的窗口。
+        let rebuildUpdate = updateWindow != nil && !updateDisplayedVersion.isEmpty
         aboutWindow?.close()
         aboutWindow = nil
+        if rebuildUpdate {
+            // 更新进度窗口独立于关于页：切换语言时不中断安装，只按新文案重建。
+            closeUpdateWindow()
+            let w = makeUpdateWindow(version: updateDisplayedVersion)
+            updateWindow = w
+            refreshUpdateWindow()
+            if updateWasVisible { w.makeKeyAndOrderFront(nil) }
+        }
         if reopen { showAbout() }
     }
 
@@ -2678,180 +2489,226 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - 关于 / 版本更新
 
     var aboutWindow: NSWindow?
-    var checkUpdateButton: NSButton?
-    var checkAlphaButton: LinkButton?
-
-    /// 已检查到、可安装的更新
-    var pendingStable: (tag: String, url: String, notes: String)?
-    var pendingAlpha: (tag: String, url: String, notes: String)?
-
-    /// 各 tag 通用包的字节数（Release JSON 的 assets[].size）。
-    /// 有它就能直接算出百分比，不必依赖下载响应头；访问可能跨线程，加锁。
-    private let assetBytesLock = NSLock()
-    private var assetBytesByTag: [String: Int] = [:]
-    var installingUpdate = false
-    var lastAutoCheck = Date.distantPast
-
-    /// 安装阶段：下载 → 解压校验 → 替换安装。
-    /// 三个阶段都只复用更新按钮（与 Alpha 文字链）提示，不额外弹窗或占新控件。
-    enum UpdatePhase { case download, verify, apply }
-    var updatePhase: UpdatePhase = .download
-    /// 下载进度 0...1；nil 表示总量未知（按钮只显示「下载中…」）
-    var downloadProgress: Double?
-
-    /// Alpha 入口自身显示检查状态（与正式版按钮一致，不占用状态行）
-    enum AlphaState {
-        case idle, checking, updateAvailable, installing, installFailed, upToDate, notFound, failed
-    }
-    var alphaState: AlphaState = .idle
-    var latestAlphaTag = ""
-    var alphaError = ""
-
-    /// 正式版按钮状态机：检查结果直接体现在按钮文案上，不再弹窗
-    enum StableState {
-        case idle, checking, updateAvailable, upToDate, installFailed, failed, installing
-    }
-    var stableState: StableState = .idle
-    var stableError = ""
-
-    /// 主更新按钮当前代表哪个通道（Alpha 检查出更新后会接管主按钮）
-    var primaryChannel: UpdateChannel = .stable
+    var aboutUpdateButton: NSButton?
 
     /// 更新通道：正式版走 releases/latest，Alpha 只取预发布
     enum UpdateChannel {
         case stable, alpha
     }
 
+    /// 已检查到、可安装的更新
+    var pendingUpdate: (tag: String, url: String, notes: String)?
+
+    /// 关于窗口更新按钮的状态，对齐 AgentIndicator：检查结果直接体现在按钮上。
+    enum AboutUpdateState {
+        case idle, checking, updateAvailable, upToDate, failed
+    }
+    var aboutUpdateState: AboutUpdateState = .idle
+    /// 防止过期的检查回调改写新一次检查的状态（Alpha 入口可在检查中再次点击）。
+    var aboutCheckSerial = 0
+
+    /// 安装阶段：下载 → 解压 → 校验 → 安装 → 完成 / 失败。
+    /// 对齐 AgentIndicator：进度显示在独立窗口里，而不是画在关于页按钮内。
+    enum UpdateStage {
+        case downloading, extracting, verifying, installing, done, failed
+    }
+    var updateWindow: NSWindow?
+    var updateStatusLabel: NSTextField?
+    var updateProgressBar: NSProgressIndicator?
+    var updateCloseButton: NSButton?
+    var updateDisplayedVersion = ""
+    var updateStage: UpdateStage = .downloading
+    /// 下载进度 0...1；nil 表示总量未知（进度条不确定态 + 不显示百分比）
+    var updateFraction: Double?
+    var updateErrorMessage = ""
+    var lastAnnouncedProgressDecile = -1
+
+    /// 各 tag 通用包的字节数（Release JSON 的 assets[].size）。
+    /// 有它就能直接算出百分比，不必依赖下载响应头；访问可能跨线程，加锁。
+    private let assetBytesLock = NSLock()
+    private var assetBytesByTag: [String: Int] = [:]
+    var installingUpdate = false
+
     @objc func showAbout() {
-        if aboutWindow == nil { aboutWindow = makeAboutWindow() }
+        // 安装进行中时继续显示进度窗口，不重新打开关于页（对齐 AgentIndicator）。
+        if installingUpdate {
+            updateWindow?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        // 丢弃上一次失败后留下的进度窗口与检查结果。
+        closeUpdateWindow()
+        aboutWindow?.close()
+        aboutWindow = nil
+        aboutCheckSerial += 1
+        pendingUpdate = nil
+        aboutUpdateState = .idle
+        aboutWindow = makeAboutWindow()
         aboutWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-        // 打开关于即自动检查正式版（60 秒内不重复请求）；结果直接显示在按钮上
-        if stableState != .checking && stableState != .installing
-            && Date().timeIntervalSince(lastAutoCheck) > 60 {
-            runUpdateCheck(.stable)
-        }
+        // 与 AgentIndicator 一致：每次打开关于都重新检查正式版。
+        startAboutUpdateCheck(.stable)
     }
 
     func makeAboutWindow() -> NSWindow {
+        let panelWidth: CGFloat = 380
+        let descWidth: CGFloat = 336
+        let descFont = NSFont.systemFont(ofSize: 12)
+        let desc = L.t("about.desc")
+        let descHeight = max(
+            CGFloat(16),
+            ceil((desc as NSString).boundingRect(
+                with: NSSize(width: descWidth, height: 10_000),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: [.font: descFont]).height / 4) * 4
+        )
+
+        // 与 AgentIndicator 的关于面板相同的纵向布局：从上沿量起、全部落在 4pt
+        // 网格上；较长的说明只把窗口撑高，不挤压下面的控件。
+        let iconTop: CGFloat = 24
+        let iconSize: CGFloat = 64
+        let nameTop = iconTop + iconSize + 8
+        let nameHeight: CGFloat = 24
+        let versionTop = nameTop + nameHeight + 4
+        let versionHeight: CGFloat = 16
+        let descTop = versionTop + versionHeight + 12
+        let updateTop = descTop + descHeight + 20
+        let buttonHeight: CGFloat = 28
+        let alphaTop = updateTop + buttonHeight + 8
+        let linkHeight: CGFloat = 16
+        let linksTop = alphaTop + linkHeight + 16
+        let copyrightTop = linksTop + linkHeight + 20
+        let copyrightHeight: CGFloat = 16
+        let closeTop = copyrightTop + copyrightHeight + 20
+        let height = closeTop + buttonHeight + 24
+
         let w = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 480, height: 366),
+            contentRect: NSRect(x: 0, y: 0, width: panelWidth, height: height),
             styleMask: [.titled, .closable],
             backing: .buffered, defer: false)
         w.title = L.t("about.title")
         w.isReleasedWhenClosed = false
+        // 只保留关闭按钮；最小化 / 缩放对本面板没有意义。
+        w.standardWindowButton(.miniaturizeButton)?.isHidden = true
+        w.standardWindowButton(.zoomButton)?.isHidden = true
         w.center()
 
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.alignment = .centerX
-        stack.spacing = 8
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        w.contentView?.addSubview(stack)
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: panelWidth, height: height))
+        w.contentView = content
+        // 视图从底边定位，布局值从顶边算。
+        func y(_ top: CGFloat, _ h: CGFloat) -> CGFloat { height - top - h }
 
         let icon = NSImageView()
         icon.image = NSApp.applicationIconImage
             ?? NSImage(systemSymbolName: "iphone", accessibilityDescription: nil)
         icon.imageScaling = .scaleProportionallyUpOrDown
-        icon.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            icon.widthAnchor.constraint(equalToConstant: 68),
-            icon.heightAnchor.constraint(equalToConstant: 68),
-        ])
-        // 版本信息就在下面，图标纯装饰，避免 VoiceOver 多念一个「图片」
+        icon.frame = NSRect(x: (panelWidth - iconSize) / 2,
+                            y: y(iconTop, iconSize),
+                            width: iconSize, height: iconSize)
+        // 版本信息就在下面，图标纯装饰，避免 VoiceOver 多念一个「图片」。
         icon.setAccessibilityElement(false)
-        stack.addArrangedSubview(icon)
-        stack.setCustomSpacing(12, after: icon)
+        content.addSubview(icon)
 
         let name = NSTextField(labelWithString: "ADB WiFi")
-        name.font = NSFont.systemFont(ofSize: 19, weight: .semibold)
-        stack.addArrangedSubview(name)
-        stack.setCustomSpacing(3, after: name)
+        name.alignment = .center
+        name.font = NSFont.boldSystemFont(ofSize: 15)
+        name.frame = NSRect(x: 0, y: y(nameTop, nameHeight),
+                            width: panelWidth, height: nameHeight)
+        content.addSubview(name)
 
-        var verText = L.t("about.version", APP_VERSION)
-        if !APP_BUILD.isEmpty { verText += L.t("about.buildSuffix", APP_BUILD) }
+        let verText = L.t("about.version", APP_VERSION)
         let ver = NSTextField(labelWithString: verText)
-        ver.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        ver.alignment = .center
         ver.textColor = .secondaryLabelColor
-        stack.addArrangedSubview(ver)
-        stack.setCustomSpacing(10, after: ver)
+        ver.frame = NSRect(x: 0, y: y(versionTop, versionHeight),
+                           width: panelWidth, height: versionHeight)
+        content.addSubview(ver)
 
-        let desc = NSTextField(wrappingLabelWithString: L.t("about.desc"))
-        desc.alignment = .center
-        desc.font = NSFont.systemFont(ofSize: 11.5)
-        desc.textColor = .secondaryLabelColor
-        desc.widthAnchor.constraint(equalToConstant: 380).isActive = true
-        stack.addArrangedSubview(desc)
-        stack.setCustomSpacing(18, after: desc)
+        let descLabel = NSTextField(wrappingLabelWithString: desc)
+        descLabel.alignment = .center
+        descLabel.font = descFont
+        descLabel.textColor = .secondaryLabelColor
+        descLabel.frame = NSRect(x: (panelWidth - descWidth) / 2,
+                                 y: y(descTop, descHeight),
+                                 width: descWidth, height: descHeight)
+        content.addSubview(descLabel)
 
-        // 正式版是主入口：大号默认按钮 + 加粗，视觉上明显突出
-        let check = ProgressButton(title: L.t("about.check"),
-                                   target: self, action: #selector(checkStableUpdates))
-        check.bezelStyle = .rounded
-        check.controlSize = .large
-        check.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
-        check.keyEquivalent = "\r"
-        check.toolTip = L.t("about.checkTip")
-        check.translatesAutoresizingMaskIntoConstraints = false
-        check.lineBreakMode = .byTruncatingTail
-        NSLayoutConstraint.activate([
-            // 只给下限：英文「Download & Install Alpha v0.0.6-alpha.3」比中文长，
-            // 固定宽度会被截断，让按钮按内容自己撑开
-            check.widthAnchor.constraint(greaterThanOrEqualToConstant: 264),
-            // 比系统默认的 28 高一点，进度条才不会挤到标题文字上
-            check.heightAnchor.constraint(equalToConstant: 32),
-        ])
-        checkUpdateButton = check
-        stack.addArrangedSubview(check)
-        stack.setCustomSpacing(10, after: check)
+        // 主更新按钮：普通 28pt 高的默认按钮（Return 触发），尺寸与参考一致。
+        let button = NSButton(title: L.t("about.check"),
+                              target: self, action: #selector(aboutUpdateButtonClicked))
+        button.bezelStyle = .rounded
+        button.controlSize = .regular
+        button.keyEquivalent = "\r"
+        button.lineBreakMode = .byTruncatingTail
+        button.frame = NSRect(x: (panelWidth - 240) / 2,
+                              y: y(updateTop, buttonHeight),
+                              width: 240, height: buttonHeight)
+        aboutUpdateButton = button
+        applyAboutUpdateState()
+        content.addSubview(button)
 
-        // Alpha 入口自身完成「状态 + 动作」
-        let alpha = LinkButton(title: L.t("about.alpha.idle"),
+        // Alpha 入口永远是这一句静态链接；点击后只是把同一次检查 / 安装流程
+        // 切到预发布通道，不再改写链接本身的状态（对齐 AgentIndicator）。
+        let alpha = LinkButton(title: L.t("about.alpha"),
                                target: self, action: #selector(checkAlphaUpdates))
-        alpha.setLink(L.t("about.alpha.idle"), size: 11.5)
+        alpha.setLink(L.t("about.alpha"), size: 12)
+        alpha.alignment = .center
         alpha.toolTip = L.t("about.alpha.tip")
-        checkAlphaButton = alpha
-        refreshAlphaLink()
-        stack.addArrangedSubview(alpha)
-        stack.setCustomSpacing(18, after: alpha)
+        alpha.frame = NSRect(x: 0, y: y(alphaTop, linkHeight),
+                             width: panelWidth, height: linkHeight)
+        content.addSubview(alpha)
 
-        // 细分隔线：把「更新区」与「外部链接 / 关闭」分开
-        let rule = NSBox()
-        rule.setAccessibilityElement(false)
-        rule.boxType = .separator
-        rule.translatesAutoresizingMaskIntoConstraints = false
-        rule.widthAnchor.constraint(equalToConstant: 360).isActive = true
-        stack.addArrangedSubview(rule)
-        stack.setCustomSpacing(14, after: rule)
-
-        let links = NSStackView()
-        links.orientation = .horizontal
-        links.spacing = 18
-        let home = LinkButton(title: L.t("about.link.home"), target: self, action: #selector(openRepo))
-        let issues = LinkButton(title: L.t("about.link.issues"), target: self, action: #selector(openIssues))
-        let releases = LinkButton(title: L.t("about.link.releases"), target: self, action: #selector(openReleases))
-        for b in [home, issues, releases] {
-            // 链接色 + 悬停下划线 + 手型光标：静态就能看出可点
-            b.setLink(b.title, size: 11)
-            links.addArrangedSubview(b)
+        let linkFont = NSFont.systemFont(ofSize: 12)
+        let linkDefs: [(String, Selector)] = [
+            (L.t("about.link.home"), #selector(openRepo)),
+            (L.t("about.link.issues"), #selector(openIssues)),
+            (L.t("about.link.releases"), #selector(openReleases)),
+        ]
+        let widths: [CGFloat] = linkDefs.map {
+            (($0.0 as NSString).size(withAttributes: [.font: linkFont]).width) + 14
         }
-        stack.addArrangedSubview(links)
-        stack.setCustomSpacing(18, after: links)
+        let gap: CGFloat = 12
+        let total = widths.reduce(0, +) + gap * CGFloat(linkDefs.count - 1)
+        var x = (panelWidth - total) / 2
+        var linkButtons: [LinkButton] = []
+        for (i, def) in linkDefs.enumerated() {
+            let b = LinkButton(title: def.0, target: self, action: def.1)
+            b.setLink(def.0, size: 12)
+            b.alignment = .center
+            b.frame = NSRect(x: x, y: y(linksTop, linkHeight),
+                             width: widths[i], height: linkHeight)
+            content.addSubview(b)
+            linkButtons.append(b)
+            x += widths[i] + gap
+        }
 
-        let close = NSButton(title: L.t("about.close"), target: self, action: #selector(closeAbout))
+        let copyright = NSTextField(labelWithString: L.t("about.copyright"))
+        copyright.alignment = .center
+        copyright.font = NSFont.systemFont(ofSize: 10)
+        copyright.textColor = .secondaryLabelColor
+        copyright.lineBreakMode = .byTruncatingTail
+        copyright.frame = NSRect(x: 0, y: y(copyrightTop, copyrightHeight),
+                                 width: panelWidth, height: copyrightHeight)
+        content.addSubview(copyright)
+
+        let close = NSButton(title: L.t("about.close"),
+                             target: self, action: #selector(closeAbout))
         close.bezelStyle = .rounded
         close.keyEquivalent = "\u{1b}"
-        close.translatesAutoresizingMaskIntoConstraints = false
-        close.widthAnchor.constraint(equalToConstant: 88).isActive = true
-        stack.addArrangedSubview(close)
+        close.frame = NSRect(x: (panelWidth - 96) / 2,
+                             y: y(closeTop, buttonHeight),
+                             width: 96, height: buttonHeight)
+        content.addSubview(close)
 
-        w.initialFirstResponder = check
-        NSLayoutConstraint.activate([
-            stack.centerXAnchor.constraint(equalTo: w.contentView!.centerXAnchor),
-            stack.topAnchor.constraint(equalTo: w.contentView!.topAnchor, constant: 26),
-            stack.leadingAnchor.constraint(greaterThanOrEqualTo: w.contentView!.leadingAnchor, constant: 24),
-            stack.trailingAnchor.constraint(lessThanOrEqualTo: w.contentView!.trailingAnchor, constant: -24),
-        ])
+        // 显式连接 Tab 顺序，与视觉顺序一致：更新 → Alpha → 三个链接 → 关闭。
+        button.nextKeyView = alpha
+        alpha.nextKeyView = linkButtons[0]
+        linkButtons[0].nextKeyView = linkButtons[1]
+        linkButtons[1].nextKeyView = linkButtons[2]
+        linkButtons[2].nextKeyView = close
+        close.nextKeyView = button
+        w.autorecalculatesKeyViewLoop = false
+        w.initialFirstResponder = button
         return w
     }
 
@@ -2866,6 +2723,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func openURL(_ s: String) {
         guard let u = URL(string: s) else { return }
         NSWorkspace.shared.open(u)
+    }
+
+    /// 展示版本去掉 tag 的 `v` 前缀（与 AgentIndicator 的「更新到 x.y.z」一致）。
+    func displayVersion(_ tag: String) -> String {
+        tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
     }
 
     /// 拆分版本号：v0.0.2-alpha.2 →（[0,0,2], "alpha.2"）
@@ -2908,286 +2770,251 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return comparePrerelease(a.pre, b.pre) > 0
     }
 
-    /// 主更新按钮：根据当前展示的通道执行检查 / 安装
-    @objc func checkStableUpdates() {
-        guard stableState != .checking, stableState != .installing,
-              alphaState != .installing else { return }
-
-        // 主按钮当前展示的是 Alpha 更新：点击安装 / 重试 Alpha
-        if primaryChannel == .alpha,
-           alphaState == .updateAvailable || alphaState == .installFailed,
-           let p = pendingAlpha {
-            installUpdate(p, channel: .alpha)
+    /// 关于窗口的唯一按钮：有可安装更新时安装它，否则重试正式版检查。
+    @objc func aboutUpdateButtonClicked() {
+        guard !installingUpdate else { return }
+        if aboutUpdateState == .updateAvailable,
+           let info = pendingUpdate, isNewer(info.tag, than: APP_VERSION) {
+            installUpdate(info)
             return
         }
-
-        if let p = pendingStable, isNewer(p.tag, than: APP_VERSION) {
-            installUpdate(p, channel: .stable)
-            return
-        }
-        runUpdateCheck(.stable, autoInstall: true)
+        // 检查失败（或初始）状态：点击重新检查，成功后再由用户点一次安装。
+        startAboutUpdateCheck(.stable)
     }
 
-    /// Alpha 入口只负责检查；结果展示到主按钮，安装由主按钮执行
+    /// Alpha 链接：清除当前看到的正式版结果，重新检查预发布通道。
+    /// 发现更新后仍由上方同一个更新按钮显示「更新到 x.y.z」并执行安装。
     @objc func checkAlphaUpdates() {
-        guard alphaState != .checking, alphaState != .installing,
-              stableState != .checking, stableState != .installing else { return }
-        runUpdateCheck(.alpha)
+        guard !installingUpdate else { return }
+        startAboutUpdateCheck(.alpha)
     }
 
-    func runUpdateCheck(_ channel: UpdateChannel, autoInstall: Bool = false) {
-        if channel == .stable {
-            primaryChannel = .stable
-            stableState = .checking
-            stableError = ""
-            setStableButtonTitle()
-            lastAutoCheck = Date()
-        } else {
-            alphaState = .checking
-            refreshAlphaLink()
-        }
-        checkAlphaButton?.isEnabled = false
+    /// 开始一次关于窗口的更新检查。两种通道共用同一套状态：
+    /// 检查中 → 可更新 / 已是最新 / 检查失败。
+    func startAboutUpdateCheck(_ channel: UpdateChannel) {
+        guard !installingUpdate else { return }
+        aboutCheckSerial += 1
+        let serial = aboutCheckSerial
+        pendingUpdate = nil
+        aboutUpdateState = .checking
+        applyAboutUpdateState()
 
         fetchLatestVersion(channel) { result in
             DispatchQueue.main.async {
-                self.refreshAlphaLink()
-
+                // Alpha 链接在检查中可再次点击，旧检查的结果必须丢弃。
+                guard serial == self.aboutCheckSerial else { return }
                 switch result {
                 case .success(let info) where !info.tag.isEmpty:
-                    if channel == .stable {
-                        if self.isNewer(info.tag, than: APP_VERSION) {
-                            self.pendingStable = info
-                            self.stableState = .updateAvailable
-                            self.stableError = ""
-                            self.primaryChannel = .stable
-                            if autoInstall { self.installUpdate(info) }
-                        } else {
-                            self.pendingStable = nil
-                            self.stableState = .upToDate
-                            self.stableError = ""
-                            self.primaryChannel = .stable
-                        }
+                    if self.isNewer(info.tag, than: APP_VERSION) {
+                        self.pendingUpdate = info
+                        self.aboutUpdateState = .updateAvailable
                     } else {
-                        self.latestAlphaTag = info.tag
-                        self.alphaError = ""
-                        if self.isNewer(info.tag, than: APP_VERSION) {
-                            self.pendingAlpha = info
-                            self.alphaState = .updateAvailable
-                            // Alpha 检查出更新后接管主按钮
-                            self.primaryChannel = .alpha
-                        } else {
-                            self.pendingAlpha = nil
-                            self.alphaState = .upToDate
-                            if self.primaryChannel == .alpha { self.primaryChannel = .stable }
-                        }
-                        self.refreshAlphaLink()
+                        self.aboutUpdateState = .upToDate
                     }
-
                 case .success:
-                    self.pendingStable = nil
-                    self.pendingAlpha = nil
-                    if channel == .stable {
-                        self.stableState = .failed
-                        self.stableError = L.t("about.status.noVersion")
-                    } else {
-                        self.alphaState = .failed
-                        self.alphaError = L.t("about.alpha.errNoVersion")
-                        self.refreshAlphaLink()
-                    }
-
-                case .failure(let err):
-                    if channel == .stable {
-                        self.pendingStable = nil
-                        self.stableState = .failed
-                        self.stableError = (err as NSError).code == 404
-                            ? L.t("about.status.noStable")
-                            : L.t("about.status.failed", err.localizedDescription)
-                    } else {
-                        self.pendingAlpha = nil
-                        if (err as NSError).code == 404 {
-                            self.alphaState = .notFound
-                            self.alphaError = ""
-                        } else {
-                            self.alphaState = .failed
-                            self.alphaError = err.localizedDescription
-                        }
-                        if self.primaryChannel == .alpha { self.primaryChannel = .stable }
-                        self.refreshAlphaLink()
-                    }
+                    self.aboutUpdateState = .failed
+                case .failure:
+                    self.aboutUpdateState = .failed
                 }
-
-                self.setStableButtonTitle()
+                self.applyAboutUpdateState()
             }
         }
     }
 
-    /// 安装中的阶段文案：下载（带百分比）→ 解压校验 → 替换安装。
-    /// 主更新按钮与 Alpha 文字链共用，保持单一数据源。
-    func installingTitle() -> String {
-        switch updatePhase {
-        case .download:
-            guard let p = downloadProgress else { return L.t("about.downloading") }
-            let pct = Int((max(0, min(1, p)) * 100).rounded())
-            return L.t("about.downloadProgress", "\(pct)%")
-        case .verify:
-            return L.t("about.verifying")
-        case .apply:
-            return L.t("about.installing")
-        }
-    }
-
-    /// 把当前阶段 / 进度映射到主按钮底部的进度轨
-    func applyButtonProgress() {
-        guard let b = checkUpdateButton as? ProgressButton else { return }
-        guard updatePhase == .download else { b.hideProgress(); return }
-        if let p = downloadProgress { b.setProgress(p) } else { b.setIndeterminate() }
-    }
-
-    /// 关于窗口状态行：把「检查 / 下载 / 安装 / 失败」的真实状态写出来，
-    /// 主更新按钮：Alpha 检查出更新时接管按钮，否则显示正式版状态
-    func setStableButtonTitle() {
-        let btn = checkUpdateButton
-        var tip = L.t("about.checkTip")
-
-        // 底部进度轨只在安装阶段可见（下载有百分比，校验/安装阶段隐藏）
-        if alphaState != .installing && stableState != .installing {
-            (btn as? ProgressButton)?.hideProgress()
-        }
-
-        if primaryChannel == .alpha {
-            switch alphaState {
-            case .installing:
-                btn?.title = installingTitle()
-                // 不禁用：点击会被 guard 拦住，灰化反而看不清进度文字
-                btn?.isEnabled = true
-                applyButtonProgress()
-                tip = pendingAlpha.map { L.t("about.tip.installing", $0.tag) } ?? L.t("about.installing")
-                btn?.toolTip = tip
-                return
-            case .installFailed:
-                btn?.title = L.t("about.alpha.installFailed")
-                btn?.isEnabled = true
-                tip = alphaError.isEmpty ? L.t("about.alpha.installFailed") : alphaError
-                btn?.toolTip = tip
-                return
-            case .updateAvailable:
-                btn?.title = pendingAlpha.map { L.t("about.alpha.download", $0.tag) } ?? L.t("about.check")
-                btn?.isEnabled = true
-                if let p = pendingAlpha {
-                    tip = L.t("about.tip.updateAvailable", APP_VERSION, p.tag)
-                }
-                btn?.toolTip = tip
-                return
-            default:
-                break
-            }
-        }
-
-        switch stableState {
+    /// 按钮只保留与 AgentIndicator 相同的四种展示：检查中、可更新、已最新、
+    /// 检查（失败后可重试）。详细信息只写日志，不在按钮上堆状态。
+    func applyAboutUpdateState() {
+        guard let button = aboutUpdateButton else { return }
+        let title: String
+        let enabled: Bool
+        switch aboutUpdateState {
+        case .idle, .failed:
+            title = L.t("about.check")
+            enabled = true
         case .checking:
-            btn?.title = L.t("about.checking")
-            // 不禁用：反复点击有 guard 兜底，禁用后灰化的按钮反而像空占位
-            btn?.isEnabled = true
-            tip = L.t("about.status.checking")
-        case .installing:
-            btn?.title = installingTitle()
-            // 不禁用：点击会被 guard 拦住，灰化反而看不清进度文字
-            btn?.isEnabled = true
-            applyButtonProgress()
-            tip = pendingStable.map { L.t("about.tip.installing", $0.tag) } ?? L.t("about.installing")
-        case .installFailed:
-            btn?.title = L.t("about.installFailed")
-            btn?.isEnabled = true
-            tip = stableError.isEmpty ? L.t("about.installFailed") : stableError
-        case .failed:
-            btn?.title = L.t("about.checkFailed")
-            btn?.isEnabled = true
-            tip = stableError.isEmpty ? L.t("about.checkFailed") : stableError
+            title = L.t("about.checking")
+            enabled = false
         case .upToDate:
-            btn?.title = L.t("about.upToDate")
-            btn?.isEnabled = true
-            tip = L.t("about.tip.upToDate", APP_VERSION)
+            title = L.t("about.upToDate")
+            enabled = false
         case .updateAvailable:
-            btn?.title = pendingStable.map { L.t("about.downloadInstall", $0.tag) } ?? L.t("about.check")
-            btn?.isEnabled = true
-            if let p = pendingStable {
-                tip = L.t("about.tip.updateAvailable", APP_VERSION, p.tag)
-            }
-        case .idle:
-            btn?.title = L.t("about.check")
-            btn?.isEnabled = true
+            let version = pendingUpdate.map { displayVersion($0.tag) } ?? ""
+            title = L.t("about.updateTo", version)
+            enabled = !version.isEmpty
         }
-        btn?.toolTip = tip
+        if button.title != title { button.title = title }
+        button.isEnabled = enabled
     }
 
-    /// Alpha 入口：文字本身就是检查状态（蓝色下划线超链接）
-    func refreshAlphaLink() {
+    /// 更新进度窗口（380×150）：更新目标、进度条、阶段文案、失败后出现的关闭按钮。
+    func makeUpdateWindow(version: String) -> NSWindow {
+        let width: CGFloat = 380
+        let height: CGFloat = 150
+        let w = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+            styleMask: [.titled, .closable],
+            backing: .buffered, defer: false)
+        w.title = L.t("update.title")
+        w.isReleasedWhenClosed = false
+        w.standardWindowButton(.miniaturizeButton)?.isHidden = true
+        w.standardWindowButton(.zoomButton)?.isHidden = true
+        w.center()
+        let content = w.contentView!
+
+        let detail = NSTextField(labelWithString: L.t("about.updateTo", version))
+        detail.alignment = .center
+        detail.lineBreakMode = .byTruncatingTail
+        detail.frame = NSRect(x: 20, y: 112, width: width - 40, height: 18)
+        content.addSubview(detail)
+
+        let bar = NSProgressIndicator(
+            frame: NSRect(x: (width - 300) / 2, y: 88, width: 300, height: 12))
+        bar.style = .bar
+        bar.controlSize = .small
+        bar.isIndeterminate = true
+        bar.isDisplayedWhenStopped = true
+        bar.minValue = 0
+        bar.maxValue = 1
+        bar.doubleValue = 0
+        bar.setAccessibilityLabel(L.t("update.progress"))
+        bar.startAnimation(nil)
+        content.addSubview(bar)
+
+        let status = NSTextField(labelWithString: L.t("update.downloading"))
+        status.alignment = .center
+        status.lineBreakMode = .byTruncatingTail
+        status.frame = NSRect(x: 20, y: 60, width: width - 40, height: 18)
+        content.addSubview(status)
+
+        let close = NSButton(title: L.t("about.close"),
+                             target: self, action: #selector(closeUpdateWindowClicked))
+        close.bezelStyle = .rounded
+        close.keyEquivalent = "\u{1b}"
+        close.frame = NSRect(x: (width - 96) / 2, y: 14, width: 96, height: 28)
+        close.isHidden = true
+        content.addSubview(close)
+
+        updateProgressBar = bar
+        updateStatusLabel = status
+        updateCloseButton = close
+        return w
+    }
+
+    /// 把当前阶段 / 下载百分比写到独立更新窗口。
+    /// 下载总量未知时，进度条转到不确定态，文案只写「正在下载更新…」。
+    func refreshUpdateWindow() {
+        guard let status = updateStatusLabel, let bar = updateProgressBar else { return }
         let text: String
-        var enabled = true
-        var tip = L.t("about.alpha.tip")
-        switch alphaState {
-        case .idle:
-            text = L.t("about.alpha.idle")
-        case .checking:
-            text = L.t("about.alpha.checking")
-            enabled = false
-            tip = L.t("about.alpha.checking")
+
+        switch updateStage {
+        case .downloading:
+            if let fraction = updateFraction {
+                let clamped = max(0, min(1, fraction))
+                let pct = Int((clamped * 100).rounded())
+                text = "\(L.t("update.downloading")) \(pct)%"
+                bar.stopAnimation(nil)
+                bar.isIndeterminate = false
+                bar.doubleValue = clamped
+                bar.setAccessibilityValue("\(pct)%")
+                let decile = pct / 10
+                if decile != lastAnnouncedProgressDecile {
+                    lastAnnouncedProgressDecile = decile
+                    NSAccessibility.post(element: bar, notification: .valueChanged)
+                }
+            } else {
+                text = L.t("update.downloading")
+                bar.isIndeterminate = true
+                bar.startAnimation(nil)
+                bar.setAccessibilityValue(nil)
+                lastAnnouncedProgressDecile = -1
+            }
+        case .extracting:
+            text = L.t("update.extracting")
+        case .verifying:
+            text = L.t("update.verifying")
         case .installing:
-            // 文字链只说明“在装”，百分比留给主按钮与进度条
-            text = L.t("about.alpha.installing")
-            enabled = false
-            tip = pendingAlpha.map { L.t("about.tip.installing", $0.tag) } ?? text
-        case .updateAvailable:
-            text = pendingAlpha.map { L.t("about.alpha.available", $0.tag) } ?? L.t("about.alpha.idle")
-            tip = pendingAlpha.map { L.t("about.alpha.tip.available", $0.tag) } ?? L.t("about.alpha.tip")
-        case .installFailed:
-            // 安装失败必须可见（不只藏在 tooltip 里），点击直接重试安装
-            text = L.t("about.alpha.installFailed")
-            tip = alphaError.isEmpty ? L.t("about.alpha.installFailed") : alphaError
-        case .upToDate:
-            text = L.t("about.alpha.upToDate")
-            tip = latestAlphaTag.isEmpty ? L.t("about.alpha.upToDate")
-                                         : L.t("about.alpha.tip.upToDate", latestAlphaTag)
-        case .notFound:
-            text = L.t("about.alpha.notFound")
-            tip = L.t("about.alpha.tip.notFound")
+            text = L.t("update.installing")
+        case .done:
+            text = L.t("update.done")
         case .failed:
-            text = L.t("about.alpha.failed")
-            tip = alphaError.isEmpty ? L.t("about.alpha.failed") : alphaError
+            text = L.t("update.failedDetail", updateErrorMessage)
         }
-        // 不加下划线：主按钮是实心蓝，Alpha 入口用蓝字即可区分，底部外部链接则退成灰色
-        checkAlphaButton?.setLink(text, size: 11.5)
-        checkAlphaButton?.isEnabled = enabled
-        checkAlphaButton?.toolTip = tip
+
+        if updateStage == .downloading {
+            // 已在上面的分支里设置好进度条状态。
+        } else if updateStage == .done {
+            bar.stopAnimation(nil)
+            bar.isIndeterminate = false
+            bar.doubleValue = 1
+            bar.setAccessibilityValue("100%")
+        } else if updateStage == .failed {
+            // 停止转圈，保留进度条所在位置；失败原因写在下面的文字里。
+            bar.stopAnimation(nil)
+            bar.isIndeterminate = false
+        } else {
+            bar.isIndeterminate = true
+            bar.startAnimation(nil)
+            bar.setAccessibilityValue(nil)
+            lastAnnouncedProgressDecile = -1
+        }
+
+        status.stringValue = text
+        let failed = updateStage == .failed
+        status.toolTip = failed ? updateErrorMessage : nil
+        updateCloseButton?.isHidden = !failed
+    }
+
+    @objc func closeUpdateWindowClicked() {
+        closeUpdateWindow()
+    }
+
+    func closeUpdateWindow() {
+        updateWindow?.close()
+        updateWindow = nil
+        updateStatusLabel = nil
+        updateProgressBar = nil
+        updateCloseButton = nil
+    }
+
+    /// 安装失败后保留进度窗口与完整错误，关闭按钮此时才出现；
+    /// 用户可读完后关闭，再重新打开关于窗口检查更新。
+    func failUpdate(_ message: String) {
+        installingUpdate = false
+        updateStage = .failed
+        updateFraction = nil
+        updateErrorMessage = message
+        refreshUpdateWindow()
     }
 
     /// 下载新版本 App → 校验签名/公证 → 退出当前进程后替换并启动新版本。
-    /// 正式版与 Alpha 走**同一条自动安装链路**，只是状态展示位置不同：
-    /// 正式版体现在「检查正式版更新」按钮上，Alpha 体现在其文字链上。
+    /// 正式版与 Alpha 共用同一条自动安装链路：点击更新按钮后关闭关于窗口，
+    /// 在独立进度窗口展示下载 / 解压 / 校验 / 安装阶段，完成后自动重启。
     /// 只替换菜单栏 App；守护脚本仍由 install.sh / get.sh 维护。
-    func installUpdate(_ info: (tag: String, url: String, notes: String),
-                       channel: UpdateChannel = .stable) {
+    func installUpdate(_ info: (tag: String, url: String, notes: String)) {
         guard !installingUpdate, isNewer(info.tag, than: APP_VERSION) else { return }
-        let version = info.tag.hasPrefix("v") ? String(info.tag.dropFirst()) : info.tag
+        let version = displayVersion(info.tag)
         let asset = "AdbWifiBar-\(version)-universal.zip"
         let zipURL = "https://github.com/\(REPO_SLUG)/releases/download/v\(version)/\(asset)"
         let destApp = NSHomeDirectory() + "/Applications/AdbWifiBar.app"
         let tmp = NSTemporaryDirectory() + "AdbWifiBarUpdate-\(UUID().uuidString)"
 
         installingUpdate = true
-        primaryChannel = channel
-        updatePhase = .download
-        downloadProgress = nil
-        updateLog("开始更新 channel=\(channel == .stable ? "stable" : "alpha") tag=\(info.tag) url=\(zipURL)")
-        checkAlphaButton?.isEnabled = false
-        checkUpdateButton?.isEnabled = false
-        if channel == .stable {
-            stableState = .installing
-        } else {
-            alphaState = .installing
-        }
-        setStableButtonTitle()
-        refreshAlphaLink()
+        updateDisplayedVersion = version
+        updateStage = .downloading
+        updateFraction = nil
+        updateErrorMessage = ""
+        lastAnnouncedProgressDecile = -1
+        updateLog("开始更新 tag=\(info.tag) url=\(zipURL)")
+
+        // 对齐 AgentIndicator：开始安装后关闭关于窗口，改用独立进度窗口。
+        aboutWindow?.close()
+        aboutWindow = nil
+        closeUpdateWindow()
+        let window = makeUpdateWindow(version: version)
+        updateWindow = window
+        refreshUpdateWindow()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
 
         DispatchQueue.global(qos: .userInitiated).async {
             let zip = tmp + "/update.zip"
@@ -3195,22 +3022,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let unpack = tmp + "/unpack"
             var failure: String?
 
-            // 下载进度回主线程刷新按钮文案（阶段切换也从这里推）
+            // 下载进度回主线程刷新进度窗口（阶段切换也从这里推）
             let onProgress: (Double?) -> Void = { p in
                 DispatchQueue.main.async {
                     guard self.installingUpdate else { return }
-                    self.downloadProgress = p
-                    self.setStableButtonTitle()
-                    self.refreshAlphaLink()
+                    self.updateFraction = p
+                    self.refreshUpdateWindow()
                 }
             }
-            let setPhase: (UpdatePhase) -> Void = { phase in
+            let setStage: (UpdateStage) -> Void = { stage in
                 DispatchQueue.main.async {
                     guard self.installingUpdate else { return }
-                    self.updatePhase = phase
-                    if phase != .download { self.downloadProgress = nil }
-                    self.setStableButtonTitle()
-                    self.refreshAlphaLink()
+                    self.updateStage = stage
+                    if stage != .downloading { self.updateFraction = nil }
+                    self.refreshUpdateWindow()
                 }
             }
 
@@ -3245,7 +3070,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
 
             if failure == nil {
-                setPhase(.verify)
+                setStage(.extracting)
                 let un = self.shellCode("/usr/bin/ditto", ["-x", "-k", zip, unpack])
                 if un.code != 0 {
                     let detail = un.out.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3257,45 +3082,31 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if failure == nil && !FileManager.default.fileExists(atPath: newApp) {
                 failure = L.t("update.err.package")
             }
-            if failure == nil { updateLog("校验通过：\(newApp)") }
 
             // 校验 Apple 签名与公证票据，避免安装被篡改的包。
             // 注意：spctl 成功时**不输出任何内容**（仅 exit 0），所以必须用退出码判定，
             // 不能用输出里是否包含 "accepted"；-vv 只为失败时能拿到原因。
             if failure == nil {
+                setStage(.verifying)
                 let verify = self.shellCode("/usr/sbin/spctl",
                                             ["-a", "-t", "exec", "-vv", newApp])
                 if verify.code != 0 {
                     let detail = verify.out.trimmingCharacters(in: .whitespacesAndNewlines)
                     failure = L.t("update.err.signature",
                                   detail.isEmpty ? L.t("update.err.unknown") : detail)
+                } else {
+                    updateLog("校验通过：\(newApp)")
                 }
             }
 
             if let f = failure {
                 updateLog("更新失败：\(f)")
-                DispatchQueue.main.async {
-                    self.installingUpdate = false
-                    self.updatePhase = .download
-                    self.downloadProgress = nil
-                    self.checkAlphaButton?.isEnabled = true
-                    self.checkUpdateButton?.isEnabled = true
-                    if channel == .stable {
-                        self.stableState = .installFailed
-                        self.stableError = f
-                    } else {
-                        self.alphaState = .installFailed
-                        self.alphaError = f
-                    }
-                    self.primaryChannel = channel
-                    self.setStableButtonTitle()
-                    self.refreshAlphaLink()
-                }
+                DispatchQueue.main.async { self.failUpdate(f) }
                 return
             }
 
             // 等当前进程退出后再替换 App，避免“自己替换自己”导致异常
-            setPhase(.apply)
+            setStage(.installing)
             let script = tmp + "/apply-update.sh"
             let body = """
             #!/bin/bash
@@ -3331,35 +3142,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 updateLog("已启动替换脚本，等当前进程退出后安装 \(info.tag)")
             } catch {
                 updateLog("无法启动替换脚本：\(error.localizedDescription)")
-                DispatchQueue.main.async {
-                    self.installingUpdate = false
-                    self.updatePhase = .download
-                    self.downloadProgress = nil
-                    self.checkAlphaButton?.isEnabled = true
-                    self.checkUpdateButton?.isEnabled = true
-                    if channel == .stable {
-                        self.stableState = .installFailed
-                        self.stableError = error.localizedDescription
-                    } else {
-                        self.alphaState = .installFailed
-                        self.alphaError = error.localizedDescription
-                    }
-                    self.primaryChannel = channel
-                    self.setStableButtonTitle()
-                    self.refreshAlphaLink()
-                }
+                DispatchQueue.main.async { self.failUpdate(error.localizedDescription) }
                 return
             }
 
             DispatchQueue.main.async {
-                self.primaryChannel = channel
-                if channel == .stable {
-                    self.stableState = .installing
-                } else {
-                    self.alphaState = .installing
-                }
-                self.setStableButtonTitle()
-                self.refreshAlphaLink()
+                self.updateStage = .done
+                self.updateFraction = 1
+                self.updateErrorMessage = ""
+                self.refreshUpdateWindow()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
                     NSApp.terminate(nil)
                 }
